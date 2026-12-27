@@ -1,0 +1,32 @@
+# local settings: contains paths of your PC
+config.json
+.env
+*.env
+
+# models, saved sessions, texts
+*.gguf
+sessions/
+books/
+minutes*.txt
+minutes-cache/
+
+# build output
+*.exe
+*.obj
+*.lib
+*.exp
+*.def
+*.dll
+*.pdb
+*.ilk
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# logs and editors
+*.log
+.vs/
+.vscode/
+.idea/

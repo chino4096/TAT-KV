@@ -1,0 +1,63 @@
+# Receipts
+
+Records of the measurements, and the program that recomputes the result tables of the main README from them.
+
+```bat
+python receipts\verify.py
+```
+
+`verify.py` needs only the standard library. It
+
+1. scores every free answer again from its text with `mark.py` and compares the result with the recorded one,
+2. checks that every planned question has exactly one answer per prompt, that the 53 selected questions and the labels of the judges are complete, that lengths and throughput fit the records, and that the reopened KV pages have the same SHA-256 as the saved ones,
+3. recomputes the tables and compares them with the main README. Exit code 0 means that everything agrees.
+
+Teacher-forced results (`all_tokens_first`), `answer_pages_fetched` and the labels of the judges are stored values. They are counted, but cannot be derived again from this folder.
+
+## Files
+
+| File | Content |
+|---|---|
+| `questions.json` | every question: expected answer, pages with the evidence (64 tokens each, counted from 0), and the meeting (issueID in the [API of the National Diet Library](https://kokkai.ndl.go.jp/api.html)) |
+| `runs/<tokens>-read.json` | prefill: throughput, KV sizes, peak VRAM, checks of the engine |
+| `runs/126976-full-kv.json` | the baseline: same engine and text, all KV in VRAM |
+| `runs/<tokens>-open.json` | the run that reopened a saved session and answered the questions |
+| `runs/<tokens>-answers.json` | every free answer with its automatic score and timings |
+| `runs/<tokens>-strict*.json` | the 53 selected questions, teacher-forced |
+| `rescoring.json` | the answers to the far questions, scored again by an LLM judge (one judgment per answer) |
+| `mark.py`, `verify.py` | scoring, and the check described above |
+
+## Terms in the records
+
+| In the records | Meaning |
+|---|---|
+| `words_per_second` | prefill throughput in **tokens** per second |
+| `answer_pages_fetched` | were all pages with the evidence among the pages loaded for this question? |
+| `local_vram_peak_gib`, `nonlocal_vram_peak_gib` | peak dedicated and shared GPU memory of the process (Windows GPU counters) |
+| `pool`, `shelf` | page slots in VRAM; offloaded pages in RAM and on the SSD |
+| `scaffold` | the pages that always stay in VRAM: 58 evenly spaced ones, besides the first two |
+| `pos_squeeze` | RoPE distance compression |
+| `first_word_seconds` | time to first token |
+
+| Prompt (`form`) | Meaning |
+|---|---|
+| `examples` | retrieved pages, two solved examples in the prompt (primary) |
+| `chat` | retrieved pages, zero-shot chat template, as in `tatkv ask` |
+| `nothing` | KV fetch disabled |
+| `evidence_only` | only the pages with the evidence and two pages on each side (needs to know the answer) |
+| `fewer_places` | 8 windows, ranked with attention heads and words together |
+| `strict` | the expected answer is given; is every token of it the first choice of the model? |
+
+| Set of questions | Meaning |
+|---|---|
+| `second_half` | 79 far questions about the second half of the 1,048,576 tokens; first used in that run |
+| `first_half` | 119 far questions about the first 524,288 tokens; first used in the run at 524,288 |
+| `recent_*` | 24 questions about the last 4,096 tokens |
+| `two_places_524288` | 12 questions with evidence in two places |
+| `selected` | 53 questions that the model had answered with the full KV at 126,976 tokens |
+
+## What was changed
+
+The records were cut down to the fields used here and formatted, and local paths were reduced to file names. `right` and `answer_pages_fetched` were added from the answers and the page lists. The values of the engine and of the launcher were not changed. `source` holds the SHA-256 of the original files; these are not published, so it identifies them but proves nothing by itself. The transcripts themselves are not included: `examples/fetch_diet_minutes.py` gets them from the public API. Questions and answers contain names of members and officials as they stand in the public transcripts.
+
+One known flaw: question `W16_17` asks for the official name of a guideline, but the expected answer is the short form used in the transcript.

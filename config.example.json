@@ -1,0 +1,11 @@
+{
+  "engine": "engine/mini_engine.exe",
+  "model": "C:/models/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-PQ2_0-mtp.gguf",
+  "library_dir": "C:/llama/bin",
+  "manifest": "C:/llama/dev/MANIFEST.json",
+  "extra_path": [],
+  "device": "ROCm0",
+  "gpu_layers": 99,
+  "ram_gib": 2,
+  "language": "en"
+}

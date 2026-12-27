@@ -1,0 +1,349 @@
+"""Recomputes the results in README.md from the raw records in this folder. Needs only Python (3.9 or newer).
+
+    python receipts/verify.py            compares README.md with the records; exit code 0 if everything agrees
+    python receipts/verify.py --write    writes the recomputed tables into README.md
+
+Every free answer is scored again from its text. Teacher-forced results (all_tokens_first), answer_pages_fetched and the
+labels in rescoring.json are stored values: they are checked for completeness and counted, but not derived again.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import mark  # noqa: E402
+
+README = HERE.parent / 'README.md'
+LENGTHS = (126976, 258048, 524288, 1048576)
+GIB = 2 ** 30
+TOKEN_BYTES = 73728 // 64 * 16          # keys and values of one token: 16 attention layers
+WINDOW, POOL, SCAFFOLD = 64, 512, 60    # pages in VRAM: the last ones, the slots, the slots that never change
+FAR = ('second_half', 'first_half')     # the answer is far back in the text
+SETS = {'second_half': 79, 'first_half': 119, 'recent_1048576': 24, 'recent_524288': 24, 'two_places_524288': 12, 'selected': 53}
+PLACES = {'second_half': (8192, 16320), 'first_half': (0, 8128), 'recent_1048576': (16320, 16384), 'recent_524288': (8128, 8192),
+          'two_places_524288': (0, 8128), 'selected': (0, 1920)}          # first page allowed, first page not allowed (64 tokens each)
+ASKED = {524288: ('first_half', 'recent_524288', 'two_places_524288'), 1048576: ('second_half', 'first_half', 'recent_1048576', 'selected')}
+FREE = {524288: ('examples', 'fewer_places'), 1048576: ('examples', 'chat', 'nothing', 'evidence_only')}   # prompts with free answers
+JUDGED = {1048576: (FAR, ('examples', 'chat')), 524288: (('first_half',), ('examples',))}
+LABELS = ('correct', 'borderline', 'wrong')
+STRICT = {'fetch': ('126976-strict', '258048-strict', '524288-strict', '1048576-strict'),
+          'no fetch': ('126976-strict-nothing-fetched', '258048-strict-nothing-fetched', '524288-strict-nothing-fetched'),
+          'no compression': ('524288-strict-no-squeeze',)}
+CUTOFF_FAR, CUTOFF_NEAR, CUTOFF_P = 159, 20, 0.05       # fixed before the run at 1,048,576 tokens
+
+
+def load(name: str) -> dict:
+    return json.loads((HERE / name).read_text('utf-8'))
+
+
+def share(right: int, n: int) -> str:
+    return '%.0f%% (%d/%d)' % (100 * right / n, right, n)
+
+
+def interval(right: int, n: int) -> str:
+    """Wilson interval, 95 %."""
+    z, p = 1.959964, right / n
+    middle, half = p + z * z / (2 * n), z * (p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5
+    return '%.0f–%.0f%%' % (100 * (middle - half) / (1 + z * z / n), 100 * (middle + half) / (1 + z * z / n))
+
+
+def clock(seconds: float) -> str:
+    return '%d:%02d' % divmod(round(seconds), 60)
+
+
+def row(name: str, cells) -> str:
+    return '| %s | %s |' % (name, ' | '.join(cells))
+
+
+class Records:
+    """All records. `problems` lists everything that is missing, listed twice, unknown or scored differently."""
+
+    def __init__(self) -> None:
+        self.problems = []
+        self.questions = self.unique('questions.json', 'questions', lambda q: q['id'])
+        for name, n in SETS.items():
+            if len(self.ids(name)) != n:
+                self.problems.append('questions.json: %d questions in the set %s, not %d' % (len(self.ids(name)), name, n))
+        for i, q in self.questions.items():
+            low, high = PLACES.get(q['set'], (0, 0))
+            if any(not isinstance(q.get(k), str) or not q[k].strip() for k in ('id', 'question', 'expected', 'meeting')) or not q['pages'] \
+                    or any(type(p) is not int or not low <= p < high for p in q['pages']) or q['pages'] != sorted(set(q['pages'])):
+                self.problems.append('questions.json: a text is missing, or the pages do not fit the set: %s' % i)
+        self.read = {n: load('runs/%d-read.json' % n) for n in LENGTHS}
+        self.opened = {n: load('runs/%d-open.json' % n) for n in ASKED}
+        self.full = load('runs/126976-full-kv.json')
+        self.check_runs()
+        self.answers = {n: self.check_answers(n) for n in ASKED}
+        self.strict = {name: self.check_strict('runs/%s.json' % name) for names in STRICT.values() for name in names}
+        for i, r in self.strict['1048576-strict'].items():      # these 53 results are stored in two files
+            if r['all_tokens_first'] != self.answers[1048576].get((i, 'strict'), {}).get('all_tokens_first'):
+                self.problems.append('runs/1048576-strict.json: another result than in 1048576-answers.json: %s' % i)
+        self.judged = self.check_labels()
+
+    def ids(self, *sets: str) -> list:
+        return [i for i, q in self.questions.items() if q['set'] in sets]
+
+    def unique(self, name: str, rows: str, key) -> dict:
+        table = {}
+        for r in load(name)[rows]:
+            if key(r) in table:
+                self.problems.append('%s: listed twice: %s' % (name, key(r)))
+            table[key(r)] = r
+        return table
+
+    def same(self, name: str, found, wanted) -> None:
+        odd = set(found) ^ set(wanted)
+        if odd:
+            self.problems.append('%s: %d entries missing or unknown, for example %s' % (name, len(odd), min(odd, key=str)))
+
+    def check_runs(self) -> None:
+        for n in LENGTHS:
+            e = self.read[n]['engine_report']
+            if e['args']['prefix'] != n or abs(n / e['read_seconds'] - e['words_per_second']) > 0.01:
+                self.problems.append('%d: length or throughput does not fit the record' % n)
+            if (e['args']['window_pages'], e['args']['pool_pages']) != (WINDOW, POOL):
+                self.problems.append('%d: other page slots than described' % n)
+        for n, j in self.opened.items():
+            saved, opened = (x['engine_report']['shelf_sha256'] for x in (self.read[n], j))
+            if saved != opened or not isinstance(saved, str) or not re.fullmatch('[0-9a-f]{64}', saved):
+                self.problems.append('%d: the reopened pages are not the saved ones' % n)
+            if j['engine_report']['args']['prefix'] != n:
+                self.problems.append('%d: the wrong session was opened' % n)
+        if self.full['engine_report']['args']['pool_pages'] * 64 + 4096 < 126976:
+            self.problems.append('the full KV cache was not in VRAM as a whole')
+
+    def check_answers(self, n: int) -> dict:
+        name = 'runs/%d-answers.json' % n
+        table = self.unique(name, 'answers', lambda r: (r['question'], r['form']))
+        self.same(name, table, {(i, form) for i in self.ids(*ASKED[n]) for form in (*FREE[n], 'strict')})
+        for (i, form), r in table.items():
+            if i not in self.questions:
+                continue
+            if form == 'strict':
+                good = type(r.get('all_tokens_first')) is bool
+            else:
+                text, n_tokens = r.get('text'), r.get('n_generated')
+                good = isinstance(text, str) and type(n_tokens) is int and type(r.get('answer_pages_fetched')) is bool \
+                    and r.get('right') is bool(mark.right(mark.first_line(text), self.questions[i]['expected'])) \
+                    and text.endswith('\n') == (r.get('stop_reason') == 'stop_string') \
+                    and (n_tokens == 1 or 0.5 <= len(text) / n_tokens <= 4)       # an empty answer has one token
+            if not good:
+                self.problems.append('%s: no usable answer, or scored differently: %s %s' % (name, i, form))
+        return table
+
+    def check_strict(self, name: str) -> dict:
+        table = self.unique(name, 'answers', lambda r: r['question'])
+        self.same(name, table, self.ids('selected'))
+        if any(type(r.get('all_tokens_first')) is not bool for r in table.values()):
+            self.problems.append('%s: an answer without a result' % name)
+        return table
+
+    def check_labels(self) -> dict:
+        name = 'rescoring.json'
+        table = self.unique(name, 'answers', lambda r: (r['tokens'], r['question']))
+        self.same(name, table, {(n, i) for n, (sets, _) in JUDGED.items() for i in self.ids(*sets)})
+        for (n, i), r in table.items():
+            if any(r.get(form) not in LABELS for form in JUDGED.get(n, ((), ()))[1]):
+                self.problems.append('%s: an unknown label: %d %s' % (name, n, i))
+        return table
+
+    def pick(self, n: int, form: str, *sets: str) -> list:
+        return [self.answers[n][i, form] for i in self.ids(*sets)]
+
+    def count(self, n: int, form: str, *sets: str) -> tuple:
+        rows = self.pick(n, form, *sets)
+        return sum(r['right'] for r in rows), len(rows)
+
+
+def sign_test(more: list, less: list) -> tuple:
+    """Exact one-sided sign test over the questions that only one of the two prompts got right."""
+    a = sum(x['right'] and not y['right'] for x, y in zip(more, less))
+    b = sum(y['right'] and not x['right'] for x, y in zip(more, less))
+    return a, b, sum(math.comb(a + b, k) for k in range(a, a + b + 1)) / 2 ** (a + b)
+
+
+def measure() -> tuple:
+    """(numbers for the charts, generated parts of README.md, problems)"""
+    r = Records()
+    if r.problems:
+        return {}, {}, r.problems
+    problems = []
+    engine = {n: r.read[n]['engine_report'] for n in LENGTHS}
+
+    def peak(n: int) -> float:                   # the highest value while reading or answering
+        return max(j['measured_by_launcher']['local_vram_peak_gib'] for j in (r.read[n], r.opened.get(n, r.read[n])))
+
+    full_peak = r.full['measured_by_launcher']['local_vram_peak_gib']
+    full_kv = {n: full_peak + max(0, n - 126976) * TOKEN_BYTES / GIB for n in LENGTHS}
+    start = {n: j['measured_by_launcher']['elapsed_seconds'] - j['questions']['seconds'] for n, j in r.opened.items()}
+    saved = {n: sum(j['engine_report']['session']['file_sizes'].values()) / GIB for n, j in r.opened.items()}
+    mean, first, decode, rollback = {}, {}, {}, {}
+    for n in ASKED:
+        rows = r.pick(n, 'examples', *(s for s in ASKED[n] if s != 'two_places_524288'))
+        mean[n] = sum(x['seconds']['total'] for x in rows) / len(rows)
+        first[n] = sum(x['first_word_seconds'] for x in rows) / len(rows)
+        rollback[n] = sum(x['restore_seconds'] for x in rows) / len(rows)
+        rates = [(x['n_generated'] - 1) / (x['seconds']['total'] - x['first_word_seconds']) for x in rows if x['n_generated'] >= 9]
+        decode[n] = sum(rates) / len(rates)      # answers of 9 to 32 tokens; shorter ones say little about speed
+
+    half, whole, new = 524288, 1048576, ('first_half',)
+    held, far, nothing = r.count(half, 'examples', *new), r.count(whole, 'examples', *FAR), r.count(whole, 'nothing', *FAR)
+    near = r.count(whole, 'examples', 'recent_1048576')
+    heading = row('Context length (tokens)', ['%s' % format(n, ',') for n in LENGTHS])
+    results = [
+        heading,
+        '|---|---:|---:|---:|---:|',
+        row('**Peak VRAM** (process, weights included)', ['**%.2f GiB**' % peak(n) for n in LENGTHS]),
+        row('KV in VRAM', ['%.2f GiB' % (engine[n]['kv_bytes'] / GIB) for n in LENGTHS]),
+        row('KV offloaded to RAM/SSD', ['%.1f GiB' % (engine[n]['shelf_bytes'] / GIB) for n in LENGTHS]),
+        row('Baseline: peak VRAM with the full KV in VRAM', ['%.1f GiB' % full_kv[126976]] + ['*%.1f GiB*' % full_kv[n] for n in LENGTHS[1:]]),
+        row('Prefill time, once per context (min:s)', [clock(engine[n]['read_seconds']) for n in LENGTHS]),
+        row('Prefill throughput', ['%.0f tok/s' % (n / engine[n]['read_seconds']) for n in LENGTHS]),
+        row('Saved session on the SSD', ['–', '–'] + ['%.1f GiB' % saved[n] for n in ASKED]),
+        row('Start with a saved session (model load included)', ['–', '–'] + ['%.0f s' % start[n] for n in ASKED]),
+        row('TTFT per query, mean', ['–', '–'] + ['%.2f s' % first[n] for n in ASKED]),
+        row('Decode throughput', ['–', '–'] + ['%.0f tok/s' % decode[n] for n in ASKED]),
+        row('Engine time per short query, mean', ['–', '–'] + ['%.2f s' % mean[n] for n in ASKED]),
+        row('State rollback after each query, mean', ['–', '–'] + ['%.2f s' % rollback[n] for n in ASKED]),
+        row('**Far-context QA accuracy** (two-shot prompt)', ['–', '–', '**%s**' % share(*held), '**%s**' % share(*far)]),
+        row('Same questions, KV fetch disabled', ['–', '–', '–', share(*nothing)]),
+    ]
+
+    def score(name: str) -> str:
+        return '%d/53' % sum(x['all_tokens_first'] for x in r.strict[name].values())
+
+    lengths = [
+        heading,
+        '|---|---:|---:|---:|---:|',
+        row('KV fetch enabled', [score(name) for name in STRICT['fetch']]),
+        row('KV fetch disabled', [score(name) for name in STRICT['no fetch']] + ['–']),
+        row('KV fetch enabled, no position compression', ['–', '–', score(*STRICT['no compression']), '–']),
+    ]
+
+    more, less, p = sign_test(r.pick(whole, 'examples', *FAR), r.pick(whole, 'nothing', *FAR))
+    if far[0] < CUTOFF_FAR or near[0] < CUTOFF_NEAR or p >= CUTOFF_P:
+        problems.append('a pre-registered cutoff was not met')
+    cutoffs = [
+        '| Pre-registered cutoff at 1,048,576 tokens | Needed | Measured |',
+        '|---|---:|---:|',
+        row('Far questions, two-shot prompt', ['≥ %d/%d' % (CUTOFF_FAR, far[1]), '%d/%d' % far]),
+        row('Near questions, two-shot prompt', ['≥ %d/%d' % (CUTOFF_NEAR, near[1]), '%d/%d' % near]),
+        row('Far questions: better than with KV fetch disabled (one-sided sign test)', ['p < %.2f' % CUTOFF_P, '%d vs %d, p = %.0e' % (more, less, p)]),
+    ]
+
+    def line(name: str, n: int, form: str, *sets: str) -> str:
+        right, count = r.count(n, form, *sets)
+        return row(name, [str(count), str(right), '%.0f%%' % (100 * right / count), interval(right, count)])
+
+    def loaded(n: int, *sets: str) -> tuple:
+        rows = r.pick(n, 'examples', *sets)
+        return sum(x['answer_pages_fetched'] for x in rows), len(rows)
+
+    def missed(n: int, *sets: str) -> tuple:     # wrong although every page with the answer had been fetched
+        wrong = [x for x in r.pick(n, 'examples', *sets) if not x['right']]
+        return sum(x['answer_pages_fetched'] for x in wrong), len(wrong)
+
+    recent = WINDOW + POOL - SCAFFOLD            # pages at the end of the text that are still in VRAM after the prefill
+    stayed = [i for i in r.ids(*FAR) if min(r.questions[i]['pages']) >= whole // 64 - recent]
+
+    def apart(form: str) -> tuple:               # (right among those questions, share of the others)
+        kept = sum(r.answers[whole][i, form]['right'] for i in stayed)
+        right, n = r.count(whole, form, *FAR)
+        return kept, share(right - kept, n - len(stayed))
+
+    details = [
+        '| Question set and prompt | n | Correct | Accuracy | 95% CI |',
+        '|---|---:|---:|---:|---:|',
+        '| **1,048,576 tokens** | | | | |',
+        line('Far, all (primary, pre-registered)', whole, 'examples', *FAR),
+        line('– held-out: second half of the context, first use', whole, 'examples', 'second_half'),
+        line('– re-test: first half, already scored at 524,288', whole, 'examples', 'first_half'),
+        line('Far, zero-shot chat template (what `tatkv ask` sends)', whole, 'chat', *FAR),
+        line('Far, KV fetch disabled', whole, 'nothing', *FAR),
+        line('Far, oracle pages only (upper reference, not usable in practice)', whole, 'evidence_only', *FAR),
+        line('Near (last 4,096 tokens)', whole, 'examples', 'recent_1048576'),
+        '| **524,288 tokens** | | | | |',
+        line('Far, held-out', half, 'examples', *new),
+        line('Near (last 4,096 tokens)', half, 'examples', 'recent_524288'),
+        line('Two-hop (evidence in two places)', half, 'examples', 'two_places_524288'),
+        '',
+        '- **Retrieval:** all evidence pages were loaded for %d of %d far questions at 524,288 tokens, and for %d of %d at 1,048,576 tokens.' % (
+            *loaded(half, *new), *loaded(whole, *FAR)),
+        '- **Fewer pages:** `fewer_places` in the receipts (8 windows, ranked with attention heads of the model and BM25 together) scored %s on the far questions at 524,288 tokens with %.0f instead of %.0f pages per question. The front end uses BM25 only.' % (
+            share(*r.count(half, 'fewer_places', *new)), *(sum(x['preload_pages_requested'] for x in r.pick(half, form, *new)) / held[1] for form in ('fewer_places', 'examples'))),
+        '- **Error analysis:** %d of %d wrong far answers at 524,288 tokens, and %d of %d at 1,048,576 tokens, came with all evidence pages in VRAM. Why the model missed them is not established.' % (
+            *missed(half, *new), *missed(whole, *FAR)),
+        '- **"KV fetch disabled" is not an empty cache.** The scaffold and the last %s tokens stay in VRAM. The evidence of %d far questions lies there, and %s of them were answered without fetching. For the other %d: %s with KV fetch, %s without.' % (
+            format(recent * 64, ','), len(stayed), 'all' if apart('nothing')[0] == len(stayed) else apart('nothing')[0], far[1] - len(stayed), apart('examples')[1], apart('nothing')[1]),
+        '- The CIs are Wilson intervals and assume independent questions. The %d far questions come from only %d meetings, often several from the same exchange, so treat the CIs as a rough guide.' % (
+            far[1], len({r.questions[i]['meeting'] for i in r.ids(*FAR)})),
+    ]
+
+    rescoring = [
+        '| Two-shot prompt | Automatic score | Judge: correct | Judge: borderline | Judge: wrong |',
+        '|---|---|---:|---:|---:|',
+    ]
+    strictly, leniently = {}, {}
+    for n, (sets, forms) in JUDGED.items():
+        for form in forms:
+            table = {(right, m): sum(r.answers[n][i, form]['right'] == right and r.judged[n, i][form] == m for i in r.ids(*sets)) for right in (True, False) for m in LABELS}
+            strictly[n, form] = table[True, 'correct'] + table[False, 'correct']
+            leniently[n, form] = strictly[n, form] + table[True, 'borderline'] + table[False, 'borderline']
+            if form == 'examples':
+                for right in (True, False):
+                    cells = [table[right, m] for m in LABELS]
+                    rescoring.append(row(format(n, ',') + ' tokens', ['%s (%d)' % ('correct' if right else 'wrong', sum(cells))] + [str(c) for c in cells]))
+    known = {i for (n, i), x in r.judged.items() if n == whole and 'general_knowledge_may_suffice' in x['flags']}
+    without = [r.answers[whole][i, 'examples']['right'] for i in r.ids(*FAR) if i not in known]
+    rescoring += [
+        '',
+        '- Borderline answers all counted as wrong: %s at 1,048,576 tokens and %s at 524,288. All counted as correct: %s and %s.' % (
+            share(strictly[whole, 'examples'], far[1]), share(strictly[half, 'examples'], held[1]), share(leniently[whole, 'examples'], far[1]), share(leniently[half, 'examples'], held[1])),
+        '- Chat template at 1,048,576 tokens: %s to %s.' % (share(strictly[whole, 'chat'], far[1]), share(leniently[whole, 'chat'], far[1])),
+        '- The judges flagged %d of the %d questions as possibly answerable from general knowledge. With KV fetch disabled, the model got %d of these right. Without them, the main result is %s.' % (
+            len(known), far[1], sum(r.answers[whole][i, 'nothing']['right'] for i in known), share(sum(without), len(without))),
+    ]
+    headline = [
+        '- **Peak VRAM: %.2f GiB** at 1,048,576 tokens (process, weights included), %.2f GiB at 258,048 tokens' % (peak(whole), peak(258048)),
+        '- **Prefill: 1,048,576 tokens in %s min** (%.0f tok/s), saved as a %.1f GiB session that reopens after a restart' % (
+            clock(engine[whole]['read_seconds']), whole / engine[whole]['read_seconds'], saved[whole]),
+        '- **Query at 1,048,576 tokens: TTFT %.2f s, decode %.0f tok/s**, %.2f s of engine time per short answer (retrieval and rollback not included)' % (first[whole], decode[whole], mean[whole]),
+        '- **Far-context QA at 1,048,576 tokens: %s correct** on short questions with evidence in one place. %.0f–%.0f%% when re-scored by LLM judges, %s with KV fetch disabled' % (
+            share(*far), 100 * strictly[whole, 'examples'] / far[1], 100 * leniently[whole, 'examples'] / far[1], share(*nothing)),
+    ]
+    numbers = dict(peak={n: peak(n) for n in LENGTHS}, full=full_kv, speed={n: n / engine[n]['read_seconds'] for n in LENGTHS}, new=held, far=far, nothing=nothing)
+    return numbers, {'headline': headline, 'results': results, 'cutoffs': cutoffs, 'details': details, 'rescoring': rescoring, 'lengths': lengths}, problems
+
+
+def main() -> int:
+    sys.stdout.reconfigure(encoding='utf-8')
+    _, blocks, problems = measure()
+    text = README.read_text('utf-8')
+    for name, lines in blocks.items():
+        first, last = '<!-- %s:start -->' % name, '<!-- %s:end -->' % name
+        if text.count(first) != 1 or text.count(last) != 1:
+            problems.append('README.md has no place for the part "%s"' % name)
+            continue
+        before, rest = text.split(first)
+        inside, after = rest.split(last)
+        wanted = '\n' + '\n'.join(lines) + '\n'
+        if '--write' in sys.argv:
+            text = before + first + wanted + last + after
+        elif inside != wanted:
+            problems.append('README.md differs from the records in the part "%s"' % name)
+        print('\n'.join(lines) + '\n')
+    if '--write' in sys.argv and not problems:
+        README.write_text(text, 'utf-8', newline='\n')
+    for p in problems:
+        print('PROBLEM: ' + p)
+    print('FAILED' if problems else 'OK: every free answer was scored again, and the generated parts of README.md agree with the records.')
+    return 1 if problems else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

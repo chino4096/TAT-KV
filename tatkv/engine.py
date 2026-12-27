@@ -1,0 +1,140 @@
+"""Starts the engine (mini_engine.exe) and talks to it through its standard input and output."""
+from __future__ import annotations
+
+import collections
+import ctypes
+import json
+import os
+import re
+import subprocess
+import threading
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+
+class EngineError(RuntimeError):
+    pass
+
+
+def free_ram_gib() -> float:
+    class Status(ctypes.Structure):
+        _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong)] + [
+            (n, ctypes.c_ulonglong) for n in ('total', 'free', 'page_total', 'page_free', 'virtual_total', 'virtual_free', 'extended')]
+    s = Status()
+    s.length = ctypes.sizeof(s)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+        raise ctypes.WinError()
+    return s.free / 2 ** 30
+
+
+class Engine:
+    """One running engine. Use it in a `with` block: leaving the block ends the program."""
+
+    def __init__(self, config: dict, arguments: Sequence[str], log: Path, stdin: bool) -> None:
+        library = Path(config['library_dir'])
+        env = dict(os.environ)
+        env['PATH'] = os.pathsep.join([str(library)] + [str(x) for x in config.get('extra_path', [])] + [env.get('PATH', '')])
+        self._log_path = log
+        self._log = open(log, 'wb')
+        self._last = collections.deque(maxlen=12)
+        command = [config['engine'], '--model', config['model'], '--dll-dir', str(library), '--manifest', config['manifest'],
+                   '--device', config['device'], '--ngl', str(config['gpu_layers'])] + [str(a) for a in arguments]
+        # An own process group: Ctrl+C stops the front end, which then closes the engine in an orderly way.
+        self.process = subprocess.Popen(command, cwd=library, env=env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=self._log, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        self._ready = False
+
+    def __enter__(self) -> 'Engine':
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    # ---------------------------------------------------------------- lines from the engine
+    def lines(self):
+        """Every line the engine prints, until it ends."""
+        for raw in self.process.stdout:
+            line = raw.decode('utf-8', 'replace').rstrip('\r\n')
+            self._last.append(line)
+            yield line
+
+    def _until(self, *tags: str, on_text: Optional[Callable[[str], None]] = None) -> Tuple[str, str]:
+        for line in self.lines():
+            if line.startswith('@@TOK ') and on_text:
+                on_text(json.loads(line[6:])['t'])
+            for tag in tags:
+                if line.startswith(tag):
+                    return tag, line[len(tag):].strip()
+        raise EngineError(self.failure())
+
+    def failure(self) -> str:
+        code = self.process.wait()
+        self._log.flush()
+        tail = Path(self._log_path).read_text('utf-8', 'replace').strip().splitlines()[-4:]
+        return 'the engine ended (code %s)\n%s\nlog: %s' % (code, '\n'.join(tail), self._log_path)
+
+    def written_bytes(self) -> int:
+        """Bytes the engine has written to disk so far (the page file has its full size from the start)."""
+        counters = (ctypes.c_ulonglong * 6)()
+        ok = ctypes.windll.kernel32.GetProcessIoCounters(ctypes.c_void_p(int(self.process._handle)), ctypes.byref(counters))
+        return counters[4] if ok else 0
+
+    # ---------------------------------------------------------------- questions
+    def wait_ready(self) -> None:
+        if not self._ready:
+            self._until('@@READY')
+            self._ready = True
+
+    def _send(self, line: str) -> None:
+        self.process.stdin.write(line.encode('ascii') + b'\n')
+        self.process.stdin.flush()
+
+    def tokenize(self, text: str) -> List[int]:
+        self.wait_ready()
+        self._send('tok\t' + text.encode('utf-8').hex())
+        tag, rest = self._until('@@IDS', '@@ERR')
+        if tag == '@@ERR':
+            raise EngineError(json.loads(rest)['error'])
+        return json.loads(rest)
+
+    def ask(self, name: str, prompt: Sequence[int], pages: str, max_new: int, on_text: Callable[[str], None] = lambda s: None,
+            seed: int = 1, temperature: float = 0.0, top_p: float = 1.0, squeeze: bool = False) -> Dict:
+        """Asks one question. `pages` stay visible while the answer is written. Returns the engine's record of the answer."""
+        self.wait_ready()
+        row = [name, ','.join(map(str, prompt)), '-', pages, str(max_new), str(seed), '%g' % temperature, '%g' % top_p, 'none', '0']
+        self._ready = False
+        self._send('\t'.join(row + (['1'] if squeeze else [])))
+        tag, rest = self._until('@@ANS', '@@ERR', on_text=on_text)
+        if tag == '@@ERR':
+            self._ready = True                   # a refused line does not start a question
+            raise EngineError(json.loads(rest)['error'])
+        return json.loads(rest)
+
+    def close(self) -> int:
+        if self.process.poll() is None and self.process.stdin:
+            try:
+                self._send('quit')
+                self.process.stdin.close()
+            except OSError:
+                pass
+        timer = threading.Timer(120, self.process.kill)
+        timer.start()
+        try:
+            for _ in self.lines():               # an engine that still prints must not block on a full pipe
+                pass
+            code = self.process.wait()
+        finally:
+            timer.cancel()
+            self._log.close()
+        return code
+
+
+def tokenize_file(config: dict, path: Path) -> List[int]:
+    """Token ids of a UTF-8 text file (llama-tokenize from the same build). Text that looks like a control token stays text."""
+    tool = Path(config['library_dir']) / 'llama-tokenize.exe'
+    done = subprocess.run([str(tool), '-m', config['model'], '-f', str(path), '--ids', '--no-bos', '--no-parse-special', '--log-disable'],
+                          cwd=tool.parent, stdin=subprocess.DEVNULL, capture_output=True)
+    found = re.search(rb'\[([0-9,\s]*)\]', done.stdout)
+    if done.returncode or not found:
+        raise EngineError('llama-tokenize failed (code %d): %s' % (done.returncode, done.stderr.decode('utf-8', 'replace')[-400:]))
+    return [int(x) for x in found.group(1).split(b',') if x.strip()]
