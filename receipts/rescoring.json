@@ -1,5 +1,5 @@
 {
- "what": "The free answers to the far questions, scored again by three LLM judges: 119 questions at 524,288 tokens, and twice 99 at 1,048,576 tokens. They saw the question, the expected answer, the passage and the answers, but not the automatic scores. examples, chat: the two prompts.",
+ "what": "The free answers to the far questions, scored again by LLM judges in three batches: the 119 questions at 524,288 tokens, and the 198 questions at 1,048,576 tokens in two batches of 99. One judgment per answer. The judges saw the question, the expected answer, the passage and the answers, but not the automatic scores. examples, chat: the two prompts. flags: remarks about the question, given separately in each batch.",
  "answers": [
   {"tokens": 1048576, "question": "H13_06", "examples": "correct", "chat": "correct", "flags": []},
   {"tokens": 1048576, "question": "H13_07", "examples": "correct", "chat": "correct", "flags": []},

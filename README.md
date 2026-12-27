@@ -17,9 +17,9 @@ The context is prefilled once through a fixed-size KV cache in VRAM. Older KV pa
 
 This is **not** full attention over 1M tokens, and it is **not** O(1) overall. VRAM is O(1); RAM + SSD and prefill time are O(T). See [Limitations](#limitations).
 
-![Peak VRAM by context length: about 8.2 GiB with TAT-KV at every length, 10.2 to 26.0 GiB with the full KV in VRAM](docs/vram.png)
+![Peak VRAM by context length: 8.16 to 8.25 GiB with TAT-KV (measured), 10.2 GiB (measured) to 26.0 GiB (calculated) with the full KV in VRAM](docs/vram.png)
 
-Memory of the process only; the Windows desktop used up to 2.8 GiB more. Hollow points are calculated lower bounds.
+Memory of the process only; the Windows desktop and other programs used another 2.7–3.5 GiB. Hollow points are calculated lower bounds.
 
 ## Results
 
@@ -43,10 +43,10 @@ Memory of the process only; the Windows desktop used up to 2.8 GiB more. Hollow 
 <!-- results:end -->
 
 - *Italic* values are calculated: the measured peak at 126,976 tokens plus 18 KiB of KV per additional token. Compute buffers also grow, so these are lower bounds. At 258,048 tokens the full KV may still fit on the card; this was not tried.
-- Peak VRAM is the dedicated memory of the process, sampled with the Windows GPU counters. Shared (host) GPU memory was 0.18 GiB. With the desktop included, the card peaked at 11.0 GiB.
+- Peak VRAM is the dedicated memory of the process, sampled with the Windows GPU counters. The process also used up to 0.19 GiB of shared (host) GPU memory. With the desktop included, the card peaked at 11.6 GiB at 126,976 tokens, 11.0 GiB in the longer runs and 13.6 GiB in the baseline run.
 - KV cache type: Q4_0 for K and V. Offloaded pages are bit-exact copies.
 - Where the offloaded pages were: in RAM up to 258,048 tokens; in RAM and then saved to the SSD at 524,288; on the SSD with a 5 GiB page cache in RAM at 1,048,576. The queries ran on the reopened sessions, with a page cache of 6 GiB (524,288) and 5 GiB (1,048,576).
-- TTFT and engine time include copying the pages into VRAM. They exclude the BM25 lookup (the page lists were prepared before these runs; about 0.04 s per query at 1,048,576 tokens) and the rollback of the state after an answer. Through the Python front end, with a 2 GiB page cache, six questions at 1,048,576 tokens took 0.8–0.9 s each, everything included.
+- TTFT, engine time and rollback are means over the two-shot answers (143 questions at 524,288 tokens, 275 at 1,048,576). TTFT and engine time include copying the pages into VRAM. They exclude the BM25 lookup (the page lists were prepared before these runs; about 0.04 s per query at 1,048,576 tokens) and the rollback of the state after an answer. Through the Python front end, with a 2 GiB page cache, six questions at 1,048,576 tokens took 0.8–0.9 s each, everything included.
 - Decode throughput is the mean over answers of 9 to 32 tokens.
 - "Start with a saved session" is the run time of the engine minus the time for the questions. Part of the model file may still have been in the file cache of Windows.
 
@@ -156,7 +156,7 @@ At 126,976 tokens the VRAM slots still hold roughly the last quarter of the cont
 - **Distances are distorted beyond 262,144 tokens.** Far passages keep their order, but the compression shrinks the distances between them. Questions about order or distance were not tested.
 - **One domain, one language, one model.** Japanese parliamentary transcripts and [Ternary-Bonsai-2.5-27B-Uncensored-Heretic](https://huggingface.co/OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF) (PQ2_0), a community derivative. The [original](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) has the same architecture and was not measured.
 - **79 of the 198 far questions were new at 1,048,576 tokens.** The other 119 had already been scored at 524,288 tokens.
-- **Not compared with plain RAG.** Retrieval here is BM25, so a text RAG could use the same passages. Prefilling 7,400 retrieved tokens would take about 11 s at the measured throughput (calculated), fewer passages less. How much accuracy the saved KV and the recurrent state add over RAG was not measured.
+- **Not compared with plain RAG.** Retrieval here is BM25, so a text RAG could use the same passages. At the measured 618–646 tok/s, prefilling 7,400 retrieved tokens would take 11–12 s (calculated). A short context without paging is probably faster, and fewer passages take less time. How much accuracy the saved KV and the recurrent state add over RAG was not measured.
 - **The GPU numbers come from the development build.** The published source is that engine plus the interactive query loop, an AVX2 code path and English comments. The published build was only smoke-tested on the GPU, not measured again. With the release package named below it prefilled and saved a 44,623-token text and answered 3 of 3 questions. With the libraries of the measurements it reopened the 1,048,576-token session, and 6 of 6 answers were identical to the measured run.
 
 ## Quickstart
@@ -211,7 +211,7 @@ python -m tatkv ask sessions\minutes
 python receipts\verify.py
 ```
 
-This scores every free answer again from its text, recomputes the headline numbers and the result tables, and compares them with this file (standard library only, exit code 0 if everything agrees). Teacher-forced results and the labels of the judges are stored values: they are checked for completeness and counted. `python tests\test_verify.py` damages copies of the records and checks that each damage is found. `python docs\charts.py` redraws the charts as SVG from the same records.
+This scores every free answer again from its text, recomputes the headline numbers, the result tables and the notes on memory and time, and compares them with this file (standard library only, exit code 0 if everything agrees). Teacher-forced results and the labels of the judges are stored values: they are checked for completeness and counted. `python tests\test_verify.py` damages copies of the records and checks that each damage is found. `python docs\charts.py` redraws the charts as SVG from the same records.
 
 ## Related work
 

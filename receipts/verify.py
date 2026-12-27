@@ -1,7 +1,7 @@
 """Recomputes the results in README.md from the raw records in this folder. Needs only Python (3.9 or newer).
 
     python receipts/verify.py            compares README.md with the records; exit code 0 if everything agrees
-    python receipts/verify.py --write    writes the recomputed tables into README.md
+    python receipts/verify.py --write    writes the recomputed parts into README.md (the marked ones; other numbers in the text are only compared)
 
 Every free answer is scored again from its text. Teacher-forced results (all_tokens_first), answer_pages_fetched and the
 labels in rescoring.json are stored values: they are checked for completeness and counted, but not derived again.
@@ -24,6 +24,8 @@ GIB = 2 ** 30
 TOKEN_BYTES = 73728 // 64 * 16          # keys and values of one token: 16 attention layers
 WINDOW, POOL, SCAFFOLD = 64, 512, 60    # pages in VRAM: the last ones, the slots, the slots that never change
 FAR = ('second_half', 'first_half')     # the answer is far back in the text
+OPENED = {524288: ('524288-open', '524288-open-strict'), 1048576: ('1048576-open', '1048576-open-oracle')}     # runs on a saved session; timings come from the first one
+MEETINGS = re.compile(r'\d{9}X\d{11}(, \d{9}X\d{11})?')
 SETS = {'second_half': 79, 'first_half': 119, 'recent_1048576': 24, 'recent_524288': 24, 'two_places_524288': 12, 'selected': 53}
 PLACES = {'second_half': (8192, 16320), 'first_half': (0, 8128), 'recent_1048576': (16320, 16384), 'recent_524288': (8128, 8192),
           'two_places_524288': (0, 8128), 'selected': (0, 1920)}          # first page allowed, first page not allowed (64 tokens each)
@@ -72,10 +74,11 @@ class Records:
         for i, q in self.questions.items():
             low, high = PLACES.get(q['set'], (0, 0))
             if any(not isinstance(q.get(k), str) or not q[k].strip() for k in ('id', 'question', 'expected', 'meeting')) or not q['pages'] \
-                    or any(type(p) is not int or not low <= p < high for p in q['pages']) or q['pages'] != sorted(set(q['pages'])):
-                self.problems.append('questions.json: a text is missing, or the pages do not fit the set: %s' % i)
+                    or any(type(p) is not int or not low <= p < high for p in q['pages']) or q['pages'] != sorted(set(q['pages'])) \
+                    or not MEETINGS.fullmatch(q['meeting']):
+                self.problems.append('questions.json: a text is missing, or the pages or the meeting do not fit: %s' % i)
         self.read = {n: load('runs/%d-read.json' % n) for n in LENGTHS}
-        self.opened = {n: load('runs/%d-open.json' % n) for n in ASKED}
+        self.opened = {n: [load('runs/%s.json' % name) for name in names] for n, names in OPENED.items()}
         self.full = load('runs/126976-full-kv.json')
         self.check_runs()
         self.answers = {n: self.check_answers(n) for n in ASKED}
@@ -101,14 +104,30 @@ class Records:
         if odd:
             self.problems.append('%s: %d entries missing or unknown, for example %s' % (name, len(odd), min(odd, key=str)))
 
+    def runs(self, n: int) -> list:
+        """The engine reports of all runs with this length, without the baseline."""
+        return [self.read[n], *self.opened.get(n, ())]
+
+    def check_source(self, name: str) -> None:
+        """The answers of a file must come from runs whose engine report is here too."""
+        n = int(name.split('/')[1].split('-')[0])
+        reports = {(j['engine_report'].get('ask') or {}).get('ask_json_sha256') for j in self.runs(n)}
+        source = {s['sha256'] for s in load(name)['source']}
+        if not source or not source <= reports:
+            self.problems.append('%s: the answers do not belong to an engine report in this folder' % name)
+
     def check_runs(self) -> None:
+        for j in (self.full, *(j for n in LENGTHS for j in self.runs(n))):
+            e = j['engine_report']
+            if e['kv_bytes'] != e['args']['ctx_actual'] * TOKEN_BYTES:
+                self.problems.append('%d: the KV cache in VRAM has another size than its cells need' % e['args']['prefix'])
         for n in LENGTHS:
             e = self.read[n]['engine_report']
             if e['args']['prefix'] != n or abs(n / e['read_seconds'] - e['words_per_second']) > 0.01:
                 self.problems.append('%d: length or throughput does not fit the record' % n)
             if (e['args']['window_pages'], e['args']['pool_pages']) != (WINDOW, POOL):
                 self.problems.append('%d: other page slots than described' % n)
-        for n, j in self.opened.items():
+        for n, j in ((n, j) for n, runs in self.opened.items() for j in runs):
             saved, opened = (x['engine_report']['shelf_sha256'] for x in (self.read[n], j))
             if saved != opened or not isinstance(saved, str) or not re.fullmatch('[0-9a-f]{64}', saved):
                 self.problems.append('%d: the reopened pages are not the saved ones' % n)
@@ -119,6 +138,7 @@ class Records:
 
     def check_answers(self, n: int) -> dict:
         name = 'runs/%d-answers.json' % n
+        self.check_source(name)
         table = self.unique(name, 'answers', lambda r: (r['question'], r['form']))
         self.same(name, table, {(i, form) for i in self.ids(*ASKED[n]) for form in (*FREE[n], 'strict')})
         for (i, form), r in table.items():
@@ -137,6 +157,7 @@ class Records:
         return table
 
     def check_strict(self, name: str) -> dict:
+        self.check_source(name)
         table = self.unique(name, 'answers', lambda r: r['question'])
         self.same(name, table, self.ids('selected'))
         if any(type(r.get('all_tokens_first')) is not bool for r in table.values()):
@@ -168,7 +189,7 @@ def sign_test(more: list, less: list) -> tuple:
 
 
 def measure() -> tuple:
-    """(numbers for the charts, generated parts of README.md, problems)"""
+    """(numbers for the charts, generated parts of README.md, problems). The part 'sentences' is a list of phrases that the text must contain."""
     r = Records()
     if r.problems:
         return {}, {}, r.problems
@@ -176,15 +197,16 @@ def measure() -> tuple:
     engine = {n: r.read[n]['engine_report'] for n in LENGTHS}
 
     def peak(n: int) -> float:                   # the highest value while reading or answering
-        return max(j['measured_by_launcher']['local_vram_peak_gib'] for j in (r.read[n], r.opened.get(n, r.read[n])))
+        return max(j['measured_by_launcher']['local_vram_peak_gib'] for j in r.runs(n))
 
     full_peak = r.full['measured_by_launcher']['local_vram_peak_gib']
     full_kv = {n: full_peak + max(0, n - 126976) * TOKEN_BYTES / GIB for n in LENGTHS}
-    start = {n: j['measured_by_launcher']['elapsed_seconds'] - j['questions']['seconds'] for n, j in r.opened.items()}
-    saved = {n: sum(j['engine_report']['session']['file_sizes'].values()) / GIB for n, j in r.opened.items()}
-    mean, first, decode, rollback = {}, {}, {}, {}
+    start = {n: j['measured_by_launcher']['elapsed_seconds'] - j['questions']['seconds'] for n, (j, _) in r.opened.items()}
+    saved = {n: sum(j['engine_report']['session']['file_sizes'].values()) / GIB for n, (j, _) in r.opened.items()}
+    mean, first, decode, rollback, asked = {}, {}, {}, {}, {}
     for n in ASKED:
         rows = r.pick(n, 'examples', *(s for s in ASKED[n] if s != 'two_places_524288'))
+        asked[n] = len(rows)
         mean[n] = sum(x['seconds']['total'] for x in rows) / len(rows)
         first[n] = sum(x['first_word_seconds'] for x in rows) / len(rows)
         rollback[n] = sum(x['restore_seconds'] for x in rows) / len(rows)
@@ -288,10 +310,11 @@ def measure() -> tuple:
         '| Two-shot prompt | Automatic score | Judge: correct | Judge: borderline | Judge: wrong |',
         '|---|---|---:|---:|---:|',
     ]
-    strictly, leniently = {}, {}
+    strictly, leniently, overruled = {}, {}, 0
     for n, (sets, forms) in JUDGED.items():
         for form in forms:
             table = {(right, m): sum(r.answers[n][i, form]['right'] == right and r.judged[n, i][form] == m for i in r.ids(*sets)) for right in (True, False) for m in LABELS}
+            overruled += table[True, 'wrong']
             strictly[n, form] = table[True, 'correct'] + table[False, 'correct']
             leniently[n, form] = strictly[n, form] + table[True, 'borderline'] + table[False, 'borderline']
             if form == 'examples':
@@ -316,14 +339,39 @@ def measure() -> tuple:
         '- **Far-context QA at 1,048,576 tokens: %s correct** on short questions with evidence in one place. %.0f–%.0f%% when re-scored by LLM judges, %s with KV fetch disabled' % (
             share(*far), 100 * strictly[whole, 'examples'] / far[1], 100 * leniently[whole, 'examples'] / far[1], share(*nothing)),
     ]
+    speed = [n / engine[n]['read_seconds'] for n in LENGTHS]
+    memory = {n: [j['measured_by_launcher'] for j in r.runs(n)] for n in LENGTHS} | {'baseline': [r.full['measured_by_launcher']]}
+    card = {n: max(m['adapter_dedicated_vram_peak_gib'] for m in runs) for n, runs in memory.items()}
+    others = [m['adapter_dedicated_vram_peak_gib'] - m['local_vram_peak_gib'] for runs in memory.values() for m in runs]
+    sentences = [        # numbers in the text around the generated parts
+        'Peak VRAM by context length: %.2f to %.2f GiB with TAT-KV (measured), %.1f GiB (measured) to %.1f GiB (calculated) with the full KV in VRAM' % (
+            min(map(peak, LENGTHS)), max(map(peak, LENGTHS)), full_kv[126976], full_kv[whole]),
+        'the Windows desktop and other programs used another %.1f–%.1f GiB' % (min(others), max(others)),
+        'The process also used up to %.2f GiB of shared (host) GPU memory.' % max(m['nonlocal_vram_peak_gib'] for runs in memory.values() for m in runs),
+        'the card peaked at %.1f GiB at 126,976 tokens, %.1f GiB in the longer runs and %.1f GiB in the baseline run' % (card[126976], max(card[n] for n in LENGTHS[1:]), card['baseline']),
+        'with a page cache of %g GiB (524,288) and %g GiB (1,048,576)' % tuple(r.opened[n][0]['engine_report']['args']['shelf_ram_limit_gib'] for n in ASKED),
+        'means over the two-shot answers (%d questions at 524,288 tokens, %d at 1,048,576)' % tuple(asked[n] for n in ASKED),
+        'Prefill throughput: %.0f, %.0f, %.0f and %.0f tok/s from 126,976 to 1,048,576 tokens. Far-context QA: %.0f%% at 524,288 tokens, %.0f%% at 1,048,576 tokens, %.0f%% with KV fetch disabled' % (
+            *speed, *(100 * a / b for a, b in (held, far, nothing))),
+        '%s KV cells (%.2f GiB): a pool of %d pages, the last %s tokens' % (format(engine[whole]['args']['ctx_actual'], ','), engine[whole]['kv_bytes'] / GIB, POOL, format(WINDOW * 64, ',')),
+        '%d KiB of KV per token, %.1f GiB per session' % (TOKEN_BYTES // 1024, saved[whole]),
+        '%.0f min, once per context' % (engine[whole]['read_seconds'] / 60),
+        '%.2f s in the engine' % mean[whole],
+        'At the measured %.0f–%.0f tok/s, prefilling 7,400 retrieved tokens would take %.0f–%.0f s' % (min(speed), max(speed), 7400 / max(speed), 7400 / min(speed)),
+        'Questions with evidence in two places: %d/%d.' % r.count(half, 'examples', 'two_places_524288'),
+        '%s answer that was scored as correct was judged wrong' % (overruled or 'No'),
+    ]
     numbers = dict(peak={n: peak(n) for n in LENGTHS}, full=full_kv, speed={n: n / engine[n]['read_seconds'] for n in LENGTHS}, new=held, far=far, nothing=nothing)
-    return numbers, {'headline': headline, 'results': results, 'cutoffs': cutoffs, 'details': details, 'rescoring': rescoring, 'lengths': lengths}, problems
+    return numbers, {'headline': headline, 'results': results, 'cutoffs': cutoffs, 'details': details, 'rescoring': rescoring, 'lengths': lengths, 'sentences': sentences}, problems
 
 
 def main() -> int:
     sys.stdout.reconfigure(encoding='utf-8')
     _, blocks, problems = measure()
     text = README.read_text('utf-8')
+    for s in blocks.pop('sentences', ()):
+        if text.count(s) != 1:
+            problems.append('README.md should say once: ' + s)
     for name, lines in blocks.items():
         first, last = '<!-- %s:start -->' % name, '<!-- %s:end -->' % name
         if text.count(first) != 1 or text.count(last) != 1:
@@ -341,7 +389,7 @@ def main() -> int:
         README.write_text(text, 'utf-8', newline='\n')
     for p in problems:
         print('PROBLEM: ' + p)
-    print('FAILED' if problems else 'OK: every free answer was scored again, and the generated parts of README.md agree with the records.')
+    print('FAILED' if problems else 'OK: every free answer was scored again, and the recomputed numbers agree with README.md.')
     return 1 if problems else 0
 
 

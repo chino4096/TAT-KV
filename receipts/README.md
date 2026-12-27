@@ -1,6 +1,6 @@
 # Receipts
 
-Records of the measurements, and the program that recomputes the result tables of the main README from them.
+Records of the measurements, and the program that recomputes the results in the main README from them.
 
 ```bat
 python receipts\verify.py
@@ -9,8 +9,8 @@ python receipts\verify.py
 `verify.py` needs only the standard library. It
 
 1. scores every free answer again from its text with `mark.py` and compares the result with the recorded one,
-2. checks that every planned question has exactly one answer per prompt, that the 53 selected questions and the labels of the judges are complete, that lengths and throughput fit the records, and that the reopened KV pages have the same SHA-256 as the saved ones,
-3. recomputes the tables and compares them with the main README. Exit code 0 means that everything agrees.
+2. checks that every planned question has exactly one answer per prompt, that the 53 selected questions and the labels of the judges are complete, that lengths and throughput fit the records, that the reopened KV pages have the same SHA-256 as the saved ones, and that the answers belong to the engine reports,
+3. recomputes the tables and the notes on memory and time, and compares them with the main README. Exit code 0 means that everything agrees.
 
 Teacher-forced results (`all_tokens_first`), `answer_pages_fetched` and the labels of the judges are stored values. They are counted, but cannot be derived again from this folder.
 
@@ -18,10 +18,12 @@ Teacher-forced results (`all_tokens_first`), `answer_pages_fetched` and the labe
 
 | File | Content |
 |---|---|
-| `questions.json` | every question: expected answer, pages with the evidence (64 tokens each, counted from 0), and the meeting (issueID in the [API of the National Diet Library](https://kokkai.ndl.go.jp/api.html)) |
+| `questions.json` | every question: expected answer, pages with the evidence (64 tokens each, counted from 0), and the meeting (issueID in the [API of the National Diet Library](https://kokkai.ndl.go.jp/api.html); two if the evidence is in two meetings) |
 | `runs/<tokens>-read.json` | prefill: throughput, KV sizes, peak VRAM, checks of the engine |
 | `runs/126976-full-kv.json` | the baseline: same engine and text, all KV in VRAM |
 | `runs/<tokens>-open.json` | the run that reopened a saved session and answered the questions |
+| `runs/1048576-open-oracle.json` | a second run on the same saved session, for the prompt `evidence_only` |
+| `runs/524288-open-strict.json` | an earlier run on the same saved session; `524288-strict.json` comes from it |
 | `runs/<tokens>-answers.json` | every free answer with its automatic score and timings |
 | `runs/<tokens>-strict*.json` | the 53 selected questions, teacher-forced |
 | `rescoring.json` | the answers to the far questions, scored again by an LLM judge (one judgment per answer) |
@@ -58,6 +60,6 @@ Teacher-forced results (`all_tokens_first`), `answer_pages_fetched` and the labe
 
 ## What was changed
 
-The records were cut down to the fields used here and formatted, and local paths were reduced to file names. `right` and `answer_pages_fetched` were added from the answers and the page lists. The values of the engine and of the launcher were not changed. `source` holds the SHA-256 of the original files; these are not published, so it identifies them but proves nothing by itself. The transcripts themselves are not included: `examples/fetch_diet_minutes.py` gets them from the public API. Questions and answers contain names of members and officials as they stand in the public transcripts.
+The records were cut down to the fields used here and formatted, and local paths were reduced to file names. `right` and `answer_pages_fetched` were added from the answers and the page lists, and `meeting` from the position of the evidence. The values of the engine and of the launcher were not changed. `source` holds the SHA-256 of the original files; these are not published, so it identifies them but proves nothing by itself. The transcripts themselves are not included: `examples/fetch_diet_minutes.py` gets them from the public API. Questions and answers contain names of members and officials as they stand in the public transcripts.
 
 One known flaw: question `W16_17` asks for the official name of a guideline, but the expected answer is the short form used in the transcript.

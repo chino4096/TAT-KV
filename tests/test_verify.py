@@ -48,6 +48,7 @@ CASES = [
     ('a page behind the end', 'questions.json', question({'pages': [16384]})),
     ('another expected answer', 'questions.json', question({'expected': 'XYZ'})),
     ('no expected answer', 'questions.json', question({'expected': ''})),
+    ('a meeting has no issueID', 'questions.json', question({'meeting': 'October 2026'})),
     ('an answer is missing', WHOLE, drop(form='examples')),
     ('an answer without fetching is missing', WHOLE, drop(form='nothing')),
     ('a wrong answer is left out', WHOLE, drop(form='examples', right=False)),
@@ -80,9 +81,14 @@ CASES = [
     ('another length', 'runs/258048-read.json', lambda j: j['engine_report']['args'].update(prefix=262144)),
     ('another peak of VRAM', 'runs/1048576-open.json', lambda j: j['measured_by_launcher'].update(local_vram_peak_gib=9.5)),
     ('another session was opened', 'runs/1048576-open.json', lambda j: j['engine_report'].update(shelf_sha256='0' * 64)),
+    ('another session was opened in a second run', 'runs/1048576-open-oracle.json', lambda j: j['engine_report'].update(shelf_sha256='0' * 64)),
+    ('answers from a run without an engine report', 'runs/524288-strict.json', lambda j: j['source'][0].update(sha256='0' * 64)),
+    ('another size of the KV cache in VRAM', 'runs/258048-read.json', lambda j: j['engine_report'].update(kv_bytes=2 ** 30)),
+    ('another peak of the whole card', 'runs/126976-read.json', lambda j: j['measured_by_launcher'].update(adapter_dedicated_vram_peak_gib=11.0)),
     ('no SHA-256 for the pages', ('runs/1048576-read.json', 'runs/1048576-open.json'), lambda j: j['engine_report'].update(shelf_sha256=None)),
     ('the baseline had fewer pages in VRAM', 'runs/126976-full-kv.json', lambda j: j['engine_report']['args'].update(pool_pages=512)),
     ('a number in README.md was changed', None, ('159/198', '169/198')),
+    ('a number in the notes of README.md was changed', None, ('peaked at 11.6 GiB', 'peaked at 11.0 GiB')),
     ('a marker in README.md is missing', None, ('<!-- details:end -->', '')),
 ]
 
