@@ -11,6 +11,7 @@ The context is prefilled once through a fixed-size KV cache in VRAM. Older KV pa
 - **Prefill: 1,048,576 tokens in 28:18 min** (618 tok/s), saved as a 19.7 GiB session that reopens after a restart
 - **Query at 1,048,576 tokens: TTFT 0.33 s, decode 39 tok/s**, 0.45 s of engine time per short answer (retrieval and rollback not included)
 - **Far-context QA at 1,048,576 tokens: 80% (159/198) correct** on short questions with evidence in one place. 77–83% when re-scored by LLM judges, 5% (10/198) with KV fetch disabled
+- **Plain RAG does better on these questions: 91% (181/198)**, with the text of the 8 best BM25 windows (about 1,000 tokens, first token after 0.82 s) and no prefill of the full 1M-token context. See [Compared with plain RAG](#compared-with-plain-rag)
 <!-- headline:end -->
 - **No training, no fine-tuning, no change to the GGUF.** Ternary-Bonsai-2.5-27B: about 2 bits per weight (7 GiB), 16 attention layers and 48 recurrent layers
 - **One PC:** Radeon RX 9070 XT 16 GB, Ryzen 7 7800X3D, 32 GB RAM, one NVMe SSD, Windows 11
@@ -129,6 +130,32 @@ All three were met, **the first two with zero margin**.
 - The judges flagged 38 of the 198 questions as possibly answerable from general knowledge. With KV fetch disabled, the model got 2 of these right. Without them, the main result is 81% (130/160).
 <!-- rescoring:end -->
 
+### Compared with plain RAG
+
+The simpler alternative: find passages with the same BM25 search, and let an unmodified `llama-server` read only their text, from an empty cache. Same model file, questions and scoring. No session and no prefill of the whole context are needed.
+
+<!-- rag:start -->
+| 1,048,576 tokens, the 198 far questions | Prompt tokens per query | Time to first token, mean | Correct | 95% CI | 53 selected questions |
+|---|---:|---:|---:|---:|---:|
+| **TAT-KV**, KV of 64 windows, two-shot (primary result) | 116 | 0.34 s | 159/198 (80%) | 74–85% | 42/53 |
+| TAT-KV, KV of 64 windows, chat template | 81 | 0.30 s | 160/198 (81%) | 75–86% | 41/53 |
+| **Plain RAG**, text of 8 windows, chat template | 1,044 | 0.82 s | 181/198 (91%) | 87–95% | 33/53 |
+| Plain RAG, text of 3 windows, chat template | 454 | 0.38 s | 165/198 (83%) | 78–88% | 31/53 |
+| Plain RAG, text of the same 64 windows, two-shot | 7,514 | 6.02 s | 179/198 (90%) | 85–94% | 45/53 |
+| Plain RAG, text of 8 windows, two-shot (first measurement, see below) | 1,079 | 0.85 s | 142/198 (72%) | 65–78% | 32/53 |
+| Text of the evidence pages only, chat template (upper reference) | 444 | 0.37 s | 195/198 (98%) | 96–99% | 53/53 |
+| Experiment: TAT-KV plus the text of 3 windows, two-shot | 490 | 0.91 s | 170/198 (86%) | 80–90% | 45/53 |
+
+- **8 windows of text beat the paged KV:** 29 questions were answered correctly only by RAG, 7 only by TAT-KV (two-sided sign test, p = 0.0006 after Holm correction for 2 comparisons). With 3 windows no difference could be shown (24 vs 18, p = 0.44; difference +3.0 points, 95% CI -3.5 to +9.6, not corrected). TAT-KV is the two-shot result here, RAG used the chat template.
+- **The same 64 windows as text also beat their KV:** 27 vs 7 (both two-shot), p = 0.0033 (Holm, 4 comparisons).
+- **Finding the pages is not enough.** 31 of the 39 wrong answers of TAT-KV came although all evidence pages had been loaded. Given the text of the evidence pages and up to two neighboring pages on each side, the model answered 195 of 198 with the chat template; given only the KV of the same pages, 167 with the two-shot prompt. The cause is not established.
+- **The fetched KV is not useless.** The text of 3 windows in front of the question gives 156 without fetched KV and 170 with it (p = 0.02, Holm). That 170 is better than the primary result could not be shown (p = 0.053).
+- **The short RAG prompts were changed and measured again.** The first measurement used the two-shot prompt of TAT-KV: 142 of 198 correct with 8 windows and 125 with 3, but 41 and 55 of the answers were empty. After that result was known, the prompt was changed to the chat template, and the same questions were measured again: 181 and 165 correct, none empty. The wording and the tests were fixed before the second run. RAG with 64 windows was not measured with the chat template.
+- **The 53 selected questions are not an accuracy.** They were chosen because the model had answered them correctly with the full KV at 126,976 tokens, and they were reused during development. Their evidence is harder to find with BM25: it is complete in the 8 best windows for 33 of them, and in the 64 best for 47. TAT-KV got 42 right, RAG with 8 windows 33, and RAG with 64 windows 45.
+<!-- rag:end -->
+
+The two programs measure the time to first token differently (`prompt_ms` of the server, and the engine's own timer, which includes the copying of the pages), and neither includes the search. The server ran with a context of 12,288 tokens and an F16 KV cache. Its peak VRAM was 8.05 GiB. All comparisons are for short, single-fact questions with one search method, on one text and one model.
+
 <details>
 <summary><b>How much is lost as the context grows (53 selected questions, teacher-forced)</b></summary>
 
@@ -148,6 +175,7 @@ At 126,976 tokens the VRAM slots still hold roughly the last quarter of the cont
 
 ## Limitations
 
+- **On these single-fact questions, the eight-window chat RAG baseline was more accurate.** On the far questions, plain RAG with 8 windows of text got 181 of 198 right, TAT-KV 159, and RAG needs no 28-minute prefill ([comparison](#compared-with-plain-rag)). An advantage of the saved KV and the recurrent state on questions that retrieval cannot answer has not been shown here.
 - **Not equivalent to full attention.** During prefill, the attention layers see only the scaffold and the most recent pages. Only the recurrent layers carry state over the whole context. How far this falls behind full attention at 524,288 tokens and beyond is unknown: that reference does not fit on this card.
 - **The approach depends on the model.** Ternary weights take 7 GiB for 27B parameters, and only 16 of the 64 layers have attention. A usual 27B model at Q4 fills most of a 16 GB card, and a model with attention in every layer needs about four times the KV.
 - **Retrieval is lexical only.** The far questions were written with at least two clues each (who, which policy, where, when, which number), so the right pages were almost always found. Queries that share no words with the text will miss.
@@ -156,7 +184,6 @@ At 126,976 tokens the VRAM slots still hold roughly the last quarter of the cont
 - **Distances are distorted beyond 262,144 tokens.** Far passages keep their order, but the compression shrinks the distances between them. Questions about order or distance were not tested.
 - **One domain, one language, one model.** Japanese parliamentary transcripts and [Ternary-Bonsai-2.5-27B-Uncensored-Heretic](https://huggingface.co/OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF) (PQ2_0), a community derivative. The [original](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) has the same architecture and was not measured.
 - **79 of the 198 far questions were new at 1,048,576 tokens.** The other 119 had already been scored at 524,288 tokens.
-- **Not compared with plain RAG.** Retrieval here is BM25, so a text RAG could use the same passages. At the measured 618–646 tok/s, prefilling 7,400 retrieved tokens would take 11–12 s (calculated). A short context without paging is probably faster, and fewer passages take less time. How much accuracy the saved KV and the recurrent state add over RAG was not measured.
 - **The GPU numbers come from the development build.** The published source is that engine plus the interactive query loop, an AVX2 code path and English comments. The published build was only smoke-tested on the GPU, not measured again. With the release package named below it prefilled and saved a 44,623-token text and answered 3 of 3 questions. With the libraries of the measurements it reopened the 1,048,576-token session, and 6 of 6 answers were identical to the measured run.
 
 ## Quickstart

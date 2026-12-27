@@ -36,6 +36,9 @@ LABELS = ('correct', 'borderline', 'wrong')
 STRICT = {'fetch': ('126976-strict', '258048-strict', '524288-strict', '1048576-strict'),
           'no fetch': ('126976-strict-nothing-fetched', '258048-strict-nothing-fetched', '524288-strict-nothing-fetched'),
           'no compression': ('524288-strict-no-squeeze',)}
+RAG = ('rag_8', 'rag_3', 'evidence_text', 'rag_64_two_shot', 'rag_8_two_shot', 'rag_3_two_shot', 'evidence_text_two_shot', 'no_text_two_shot')
+STOPS = ('stop_string', 'eog', 'max_new')
+REREAD = {'kv_and_text_3': (*FAR, 'selected', 'recent_1048576'), 'text_3_only': (*FAR, 'selected')}
 CUTOFF_FAR, CUTOFF_NEAR, CUTOFF_P = 159, 20, 0.05       # fixed before the run at 1,048,576 tokens
 
 
@@ -87,6 +90,7 @@ class Records:
             if r['all_tokens_first'] != self.answers[1048576].get((i, 'strict'), {}).get('all_tokens_first'):
                 self.problems.append('runs/1048576-strict.json: another result than in 1048576-answers.json: %s' % i)
         self.judged = self.check_labels()
+        self.rag, self.reread = self.check_rag(), self.check_reread()
 
     def ids(self, *sets: str) -> list:
         return [i for i, q in self.questions.items() if q['set'] in sets]
@@ -164,6 +168,35 @@ class Records:
             self.problems.append('%s: an answer without a result' % name)
         return table
 
+    def check_rag(self) -> dict:
+        """Answers of an unmodified llama-server that reads only the retrieved text."""
+        name = 'runs/1048576-rag.json'
+        table = self.unique(name, 'answers', lambda r: (r['question'], r['form']))
+        self.same(name, table, {(i, form) for i in self.ids(*FAR, 'selected') for form in RAG})
+        for (i, form), r in table.items():
+            text, n_tokens, stop = r.get('text'), r.get('n_generated'), r.get('stop_type')
+            good = i in self.questions and isinstance(text, str) and '\n' not in text and type(n_tokens) is int and 1 <= n_tokens <= 32 \
+                and stop in ('eos', 'word', 'limit') and (stop != 'limit' or n_tokens == 32) and (text == '') == (n_tokens == 1) and type(r.get('evidence_in_prompt')) is bool and r.get('prompt_ms', 0) > 0 \
+                and r.get('right') is bool(mark.right(mark.first_line(text), self.questions[i]['expected'])) \
+                and (n_tokens == 1 or 0.5 <= len(text) / (n_tokens - (stop != 'limit')) <= 10)     # the last token ends the answer; "JavaScript" is one token
+            if not good:
+                self.problems.append('%s: no usable answer, or scored differently: %s %s' % (name, i, form))
+        return table
+
+    def check_reread(self) -> dict:
+        name = 'runs/1048576-reread.json'
+        table = self.unique(name, 'answers', lambda r: (r['question'], r['form']))
+        self.same(name, table, {(i, form) for form, sets in REREAD.items() for i in self.ids(*sets)})
+        for (i, form), r in table.items():
+            text, n_tokens, stop = r.get('text'), r.get('n_generated'), r.get('stop_reason')
+            good = i in self.questions and isinstance(text, str) and type(n_tokens) is int and 1 <= n_tokens <= 32 \
+                and stop in STOPS and (stop != 'max_new' or n_tokens == 32) and text.endswith('\n') == (stop == 'stop_string') \
+                and type(r.get('answer_pages_fetched')) is bool and (n_tokens == 1 or 0.5 <= len(text) / n_tokens <= 10) \
+                and r.get('right') is bool(mark.right(mark.first_line(text), self.questions[i]['expected']))
+            if not good:
+                self.problems.append('%s: no usable answer, or scored differently: %s %s' % (name, i, form))
+        return table
+
     def check_labels(self) -> dict:
         name = 'rescoring.json'
         table = self.unique(name, 'answers', lambda r: (r['tokens'], r['question']))
@@ -186,6 +219,38 @@ def sign_test(more: list, less: list) -> tuple:
     a = sum(x['right'] and not y['right'] for x, y in zip(more, less))
     b = sum(y['right'] and not x['right'] for x, y in zip(more, less))
     return a, b, sum(math.comb(a + b, k) for k in range(a, a + b + 1)) / 2 ** (a + b)
+
+
+def two_sided(first: list, second: list) -> tuple:
+    """Exact two-sided sign test; the number that only the first or only the second got right, and p."""
+    a = sum(x['right'] and not y['right'] for x, y in zip(first, second))
+    b = sum(y['right'] and not x['right'] for x, y in zip(first, second))
+    return a, b, min(1.0, 2 * sum(math.comb(a + b, k) for k in range(min(a, b) + 1)) / 2 ** (a + b))
+
+
+def paired_interval(a: int, b: int, n: int, z: float = 1.959964) -> tuple:
+    """Score interval (Tango 1998), 95 %, for the difference of two paired shares; a, b: right in only one of them."""
+    def score(d: float) -> float:
+        p, q = (2 * n - a + b) * d - a - b, -b * d * (1 - d)
+        s = (math.sqrt(max(0.0, p * p - 8 * n * q)) - p) / (4 * n)
+        v = n * (2 * s + d * (1 - d))
+        return (a - b - n * d) / math.sqrt(v) if v > 0 else math.copysign(math.inf, a - b - n * d)
+    ends = []
+    for side in (-1, 1):
+        inner, outer = (a - b) / n, float(side)
+        for _ in range(80):
+            middle = (inner + outer) / 2
+            inner, outer = (middle, outer) if abs(score(middle)) < z else (inner, middle)
+        ends.append(outer)
+    return tuple(ends)
+
+
+def holm(p: list) -> list:
+    """Correction for testing several comparisons."""
+    out, top = [0.0] * len(p), 0.0
+    for i, k in enumerate(sorted(range(len(p)), key=p.__getitem__)):
+        out[k] = top = max(top, min(1.0, (len(p) - i) * p[k]))
+    return out
 
 
 def measure() -> tuple:
@@ -331,6 +396,53 @@ def measure() -> tuple:
         '- The judges flagged %d of the %d questions as possibly answerable from general knowledge. With KV fetch disabled, the model got %d of these right. Without them, the main result is %s.' % (
             len(known), far[1], sum(r.answers[whole][i, 'nothing']['right'] for i in known), share(sum(without), len(without))),
     ]
+    kv = {form: r.pick(whole, form, *FAR) for form in ('examples', 'chat')}
+    ids, chosen = r.ids(*FAR), r.ids('selected')
+    rag = {form: [r.rag[i, form] for i in ids] for form in RAG}
+    both = {form: [r.reread[i, form] for i in ids] for form in REREAD}
+
+    def compared(name: str, rows: list, others: list, first_token: float) -> str:
+        right = sum(x['right'] for x in rows)
+        return row(name, [format(round(sum(x['n_prompt'] for x in rows) / len(rows)), ','), '%.2f s' % first_token, '%d/%d (%.0f%%)' % (right, len(rows), 100 * right / len(rows)),
+                          interval(right, len(rows)), '%d/%d' % (sum(x['right'] for x in others), len(others))])
+
+    def server(name: str, form: str) -> str:
+        return compared(name, rag[form], [r.rag[i, form] for i in chosen], sum(x['prompt_ms'] for x in rag[form]) / len(ids) / 1000)
+
+    def paged(name: str, rows: list, others: list) -> str:
+        return compared(name, rows, others, sum(x['first_word_seconds'] for x in rows) / len(rows))
+
+    later = [two_sided(rag[form], kv['examples']) for form in ('rag_8', 'rag_3')]
+    earlier = [two_sided(*pair) for pair in ((rag['rag_64_two_shot'], kv['examples']), (rag['rag_8_two_shot'], kv['examples']), (both['kv_and_text_3'], kv['examples']), (both['kv_and_text_3'], both['text_3_only']))]
+    p_later, p_earlier = holm([x[2] for x in later]), holm([x[2] for x in earlier])
+    if not (p_later[0] < 0.05 <= p_later[1] and p_earlier[0] < 0.05 and p_earlier[3] < 0.05 <= min(p_earlier[1:3]) and later[0][0] > later[0][1] and earlier[0][0] > earlier[0][1] and earlier[3][0] > earlier[3][1]):
+        problems.append('the comparison with RAG does not read as described')
+    count = lambda rows: sum(x['right'] for x in rows)
+    empty = lambda form: sum(not x['text'].strip() for x in rag[form])
+    comparison = [
+        '| 1,048,576 tokens, the 198 far questions | Prompt tokens per query | Time to first token, mean | Correct | 95% CI | 53 selected questions |',
+        '|---|---:|---:|---:|---:|---:|',
+        paged('**TAT-KV**, KV of 64 windows, two-shot (primary result)', kv['examples'], r.pick(whole, 'examples', 'selected')),
+        paged('TAT-KV, KV of 64 windows, chat template', kv['chat'], r.pick(whole, 'chat', 'selected')),
+        server('**Plain RAG**, text of 8 windows, chat template', 'rag_8'),
+        server('Plain RAG, text of 3 windows, chat template', 'rag_3'),
+        server('Plain RAG, text of the same 64 windows, two-shot', 'rag_64_two_shot'),
+        server('Plain RAG, text of 8 windows, two-shot (first measurement, see below)', 'rag_8_two_shot'),
+        server('Text of the evidence pages only, chat template (upper reference)', 'evidence_text'),
+        paged('Experiment: TAT-KV plus the text of 3 windows, two-shot', both['kv_and_text_3'], [r.reread[i, 'kv_and_text_3'] for i in chosen]),
+        '',
+        '- **8 windows of text beat the paged KV:** %d questions were answered correctly only by RAG, %d only by TAT-KV (two-sided sign test, p = %.4f after Holm correction for 2 comparisons). With 3 windows no difference could be shown (%d vs %d, p = %.2f; difference %+.1f points, 95%% CI %+.1f to %+.1f, not corrected). TAT-KV is the two-shot result here, RAG used the chat template.' % (
+            *later[0][:2], p_later[0], *later[1][:2], p_later[1], 100 * (later[1][0] - later[1][1]) / len(ids), *(100 * x for x in paired_interval(*later[1][:2], len(ids)))),
+        '- **The same 64 windows as text also beat their KV:** %d vs %d (both two-shot), p = %.4f (Holm, 4 comparisons).' % (*earlier[0][:2], p_earlier[0]),
+        '- **Finding the pages is not enough.** %d of the %d wrong answers of TAT-KV came although all evidence pages had been loaded. Given the text of the evidence pages and up to two neighboring pages on each side, the model answered %d of %d with the chat template; given only the KV of the same pages, %d with the two-shot prompt. The cause is not established.' % (
+            *missed(whole, *FAR), count(rag['evidence_text']), len(ids), r.count(whole, 'evidence_only', *FAR)[0]),
+        '- **The fetched KV is not useless.** The text of 3 windows in front of the question gives %d without fetched KV and %d with it (p = %.2f, Holm). That %d is better than the primary result could not be shown (p = %.3f).' % (
+            count(both['text_3_only']), count(both['kv_and_text_3']), p_earlier[3], count(both['kv_and_text_3']), p_earlier[2]),
+        '- **The short RAG prompts were changed and measured again.** The first measurement used the two-shot prompt of TAT-KV: %d of %d correct with 8 windows and %d with 3, but %d and %d of the answers were empty. After that result was known, the prompt was changed to the chat template, and the same questions were measured again: %d and %d correct, %s empty. The wording and the tests were fixed before the second run. RAG with 64 windows was not measured with the chat template.' % (
+            count(rag['rag_8_two_shot']), len(ids), count(rag['rag_3_two_shot']), empty('rag_8_two_shot'), empty('rag_3_two_shot'), count(rag['rag_8']), count(rag['rag_3']), (empty('rag_8') + empty('rag_3')) or 'none'),
+        '- **The 53 selected questions are not an accuracy.** They were chosen because the model had answered them correctly with the full KV at 126,976 tokens, and they were reused during development. Their evidence is harder to find with BM25: it is complete in the 8 best windows for %d of them, and in the 64 best for %d. TAT-KV got %d right, RAG with 8 windows %d, and RAG with 64 windows %d.' % (
+            *(sum(r.rag[i, form]['evidence_in_prompt'] for i in chosen) for form in ('rag_8', 'rag_64_two_shot')), r.count(whole, 'examples', 'selected')[0], *(sum(r.rag[i, form]['right'] for i in chosen) for form in ('rag_8', 'rag_64_two_shot'))),
+    ]
     headline = [
         '- **Peak VRAM: %.2f GiB** at 1,048,576 tokens (process, weights included), %.2f GiB at 258,048 tokens' % (peak(whole), peak(258048)),
         '- **Prefill: 1,048,576 tokens in %s min** (%.0f tok/s), saved as a %.1f GiB session that reopens after a restart' % (
@@ -338,6 +450,8 @@ def measure() -> tuple:
         '- **Query at 1,048,576 tokens: TTFT %.2f s, decode %.0f tok/s**, %.2f s of engine time per short answer (retrieval and rollback not included)' % (first[whole], decode[whole], mean[whole]),
         '- **Far-context QA at 1,048,576 tokens: %s correct** on short questions with evidence in one place. %.0f–%.0f%% when re-scored by LLM judges, %s with KV fetch disabled' % (
             share(*far), 100 * strictly[whole, 'examples'] / far[1], 100 * leniently[whole, 'examples'] / far[1], share(*nothing)),
+        '- **Plain RAG does better on these questions: %s**, with the text of the 8 best BM25 windows (about %s tokens, first token after %.2f s) and no prefill of the full 1M-token context. See [Compared with plain RAG](#compared-with-plain-rag)' % (
+            share(count(rag['rag_8']), len(ids)), format(int(round(sum(x['n_prompt'] for x in rag['rag_8']) / len(ids), -2)), ','), sum(x['prompt_ms'] for x in rag['rag_8']) / len(ids) / 1000),
     ]
     speed = [n / engine[n]['read_seconds'] for n in LENGTHS]
     memory = {n: [j['measured_by_launcher'] for j in r.runs(n)] for n in LENGTHS} | {'baseline': [r.full['measured_by_launcher']]}
@@ -357,12 +471,13 @@ def measure() -> tuple:
         '%d KiB of KV per token, %.1f GiB per session' % (TOKEN_BYTES // 1024, saved[whole]),
         '%.0f min, once per context' % (engine[whole]['read_seconds'] / 60),
         '%.2f s in the engine' % mean[whole],
-        'At the measured %.0f–%.0f tok/s, prefilling 7,400 retrieved tokens would take %.0f–%.0f s' % (min(speed), max(speed), 7400 / max(speed), 7400 / min(speed)),
+        'plain RAG with 8 windows of text got %d of %d right, TAT-KV %d' % (count(rag['rag_8']), len(ids), far[0]),
+        'Its peak VRAM was %.2f GiB' % max(x['local_vram_peak_gib'] for x in load('runs/1048576-rag.json')['runs']),
         'Questions with evidence in two places: %d/%d.' % r.count(half, 'examples', 'two_places_524288'),
         '%s answer that was scored as correct was judged wrong' % (overruled or 'No'),
     ]
     numbers = dict(peak={n: peak(n) for n in LENGTHS}, full=full_kv, speed={n: n / engine[n]['read_seconds'] for n in LENGTHS}, new=held, far=far, nothing=nothing)
-    return numbers, {'headline': headline, 'results': results, 'cutoffs': cutoffs, 'details': details, 'rescoring': rescoring, 'lengths': lengths, 'sentences': sentences}, problems
+    return numbers, {'headline': headline, 'results': results, 'cutoffs': cutoffs, 'details': details, 'rescoring': rescoring, 'rag': comparison, 'lengths': lengths, 'sentences': sentences}, problems
 
 
 def main() -> int:

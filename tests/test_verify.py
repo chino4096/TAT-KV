@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+RAG, REREAD = 'runs/1048576-rag.json', 'runs/1048576-reread.json'
 HALF, WHOLE = 'runs/524288-answers.json', 'runs/1048576-answers.json'
 
 
@@ -77,6 +78,21 @@ CASES = [
     ('a label is listed twice', 'rescoring.json', double(tokens=1048576)),
     ('an unknown label', 'rescoring.json', change({'chat': 'good'}, tokens=1048576)),
     ('a label was changed', 'rescoring.json', change({'examples': 'correct'}, examples='wrong')),
+    ('a RAG answer is missing', RAG, drop(form='rag_8')),
+    ('a RAG answer is listed twice', RAG, double(form='rag_3')),
+    ('a wrong RAG answer is recorded as right', RAG, change({'right': True}, form='rag_8', right=False)),
+    ('the text of a RAG answer was emptied', RAG, change({'text': ''}, form='rag_8', right=False)),
+    ('an unknown RAG prompt', RAG, change({'form': 'rag_9'}, form='rag_8')),
+    ('a RAG answer does not say how it ended', RAG, forget('stop_type', form='rag_8')),
+    ('a RAG answer ended in an unknown way', RAG, change({'stop_type': 'other'}, form='rag_3')),
+    ('a short RAG answer is said to have reached the limit', RAG, change({'stop_type': 'limit'}, form='rag_8', stop_type='eos')),
+    ('a long RAG answer has one token', RAG, change({'n_generated': 1}, form='rag_8', right=True)),
+    ('an answer of the experiment does not say how it ended', REREAD, forget('stop_reason', form='kv_and_text_3')),
+    ('an answer of the experiment has no length', REREAD, forget('n_generated', form='kv_and_text_3')),
+    ('another time of RAG', RAG, change({'prompt_ms': 90000.0}, form='rag_8')),
+    ('another peak of VRAM with RAG', RAG, lambda j: j['runs'][1].update(local_vram_peak_gib=9.0)),
+    ('an answer of the experiment is missing', REREAD, drop(form='text_3_only')),
+    ('a result of the experiment was changed', REREAD, change({'right': True}, form='kv_and_text_3', right=False)),
     ('another throughput', 'runs/1048576-read.json', lambda j: j['engine_report'].update(words_per_second=900.0)),
     ('another length', 'runs/258048-read.json', lambda j: j['engine_report']['args'].update(prefix=262144)),
     ('another peak of VRAM', 'runs/1048576-open.json', lambda j: j['measured_by_launcher'].update(local_vram_peak_gib=9.5)),
@@ -89,6 +105,7 @@ CASES = [
     ('the baseline had fewer pages in VRAM', 'runs/126976-full-kv.json', lambda j: j['engine_report']['args'].update(pool_pages=512)),
     ('a number in README.md was changed', None, ('159/198', '169/198')),
     ('a number in the notes of README.md was changed', None, ('peaked at 11.6 GiB', 'peaked at 11.0 GiB')),
+    ('a number of the comparison with RAG was changed', None, ('got 181 of 198', 'got 151 of 198')),
     ('a marker in README.md is missing', None, ('<!-- details:end -->', '')),
 ]
 
