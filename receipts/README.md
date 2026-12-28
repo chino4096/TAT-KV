@@ -28,6 +28,7 @@ Teacher-forced results (`all_tokens_first`), `answer_pages_fetched` and the labe
 | `runs/<tokens>-strict*.json` | the 53 selected questions, teacher-forced |
 | `runs/1048576-rag.json` | plain RAG for comparison: every answer of an unmodified `llama-server` that read only the retrieved text |
 | `runs/1048576-reread.json` | an experiment on the saved session: the text of the 3 best windows in front of the question |
+| `runs/1048576-reread-chat.json` | an experiment on the saved session: the prompt of `rag_8` after the fetched KV |
 | `rescoring.json` | the answers to the far questions, scored again by an LLM judge (one judgment per answer) |
 | `mark.py`, `verify.py` | scoring, and the check described above |
 
@@ -56,6 +57,7 @@ Teacher-forced results (`all_tokens_first`), `answer_pages_fetched` and the labe
 | `evidence_text` | text of the evidence pages and two pages on each side, chat template |
 | `*_two_shot` | the same with two solved examples instead of the chat template; `rag_64_two_shot` has the 64 windows whose KV TAT-KV fetches, `no_text_two_shot` no passage |
 | `kv_and_text_3`, `text_3_only` | on the saved session, two-shot: text of the 3 best windows with and without the fetched KV |
+| `kv_and_text_8_chat` | on the saved session, with the KV of the 64 windows: the same prompt as `rag_8` |
 | `strict` | the expected answer is given; is every token of it the first choice of the model? |
 
 | Set of questions | Meaning |

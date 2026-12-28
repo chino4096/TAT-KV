@@ -38,7 +38,8 @@ STRICT = {'fetch': ('126976-strict', '258048-strict', '524288-strict', '1048576-
           'no compression': ('524288-strict-no-squeeze',)}
 RAG = ('rag_8', 'rag_3', 'evidence_text', 'rag_64_two_shot', 'rag_8_two_shot', 'rag_3_two_shot', 'evidence_text_two_shot', 'no_text_two_shot')
 STOPS = ('stop_string', 'eog', 'max_new')
-REREAD = {'kv_and_text_3': (*FAR, 'selected', 'recent_1048576'), 'text_3_only': (*FAR, 'selected')}
+REREAD = {'runs/1048576-reread.json': {'kv_and_text_3': (*FAR, 'selected', 'recent_1048576'), 'text_3_only': (*FAR, 'selected')},
+          'runs/1048576-reread-chat.json': {'kv_and_text_8_chat': (*FAR, 'selected', 'recent_1048576')}}
 CUTOFF_FAR, CUTOFF_NEAR, CUTOFF_P = 159, 20, 0.05       # fixed before the run at 1,048,576 tokens
 
 
@@ -90,7 +91,7 @@ class Records:
             if r['all_tokens_first'] != self.answers[1048576].get((i, 'strict'), {}).get('all_tokens_first'):
                 self.problems.append('runs/1048576-strict.json: another result than in 1048576-answers.json: %s' % i)
         self.judged = self.check_labels()
-        self.rag, self.reread = self.check_rag(), self.check_reread()
+        self.rag, self.reread = self.check_rag(), {k: x for name in REREAD for k, x in self.check_reread(name).items()}
 
     def ids(self, *sets: str) -> list:
         return [i for i, q in self.questions.items() if q['set'] in sets]
@@ -183,10 +184,10 @@ class Records:
                 self.problems.append('%s: no usable answer, or scored differently: %s %s' % (name, i, form))
         return table
 
-    def check_reread(self) -> dict:
-        name = 'runs/1048576-reread.json'
+    def check_reread(self, name: str) -> dict:
+        """Answers of the experiments that put retrieved text after the saved context."""
         table = self.unique(name, 'answers', lambda r: (r['question'], r['form']))
-        self.same(name, table, {(i, form) for form, sets in REREAD.items() for i in self.ids(*sets)})
+        self.same(name, table, {(i, form) for form, sets in REREAD[name].items() for i in self.ids(*sets)})
         for (i, form), r in table.items():
             text, n_tokens, stop = r.get('text'), r.get('n_generated'), r.get('stop_reason')
             good = i in self.questions and isinstance(text, str) and type(n_tokens) is int and 1 <= n_tokens <= 32 \
@@ -399,7 +400,8 @@ def measure() -> tuple:
     kv = {form: r.pick(whole, form, *FAR) for form in ('examples', 'chat')}
     ids, chosen = r.ids(*FAR), r.ids('selected')
     rag = {form: [r.rag[i, form] for i in ids] for form in RAG}
-    both = {form: [r.reread[i, form] for i in ids] for form in REREAD}
+    both = {form: [r.reread[i, form] for i in ids] for forms in REREAD.values() for form in forms}
+    added = two_sided(both['kv_and_text_8_chat'], rag['rag_8'])
 
     def compared(name: str, rows: list, others: list, first_token: float) -> str:
         right = sum(x['right'] for x in rows)
@@ -415,7 +417,7 @@ def measure() -> tuple:
     later = [two_sided(rag[form], kv['examples']) for form in ('rag_8', 'rag_3')]
     earlier = [two_sided(*pair) for pair in ((rag['rag_64_two_shot'], kv['examples']), (rag['rag_8_two_shot'], kv['examples']), (both['kv_and_text_3'], kv['examples']), (both['kv_and_text_3'], both['text_3_only']))]
     p_later, p_earlier = holm([x[2] for x in later]), holm([x[2] for x in earlier])
-    if not (p_later[0] < 0.05 <= p_later[1] and p_earlier[0] < 0.05 and p_earlier[3] < 0.05 <= min(p_earlier[1:3]) and later[0][0] > later[0][1] and earlier[0][0] > earlier[0][1] and earlier[3][0] > earlier[3][1]):
+    if not (p_later[0] < 0.05 <= p_later[1] and p_earlier[0] < 0.05 and p_earlier[3] < 0.05 <= min(p_earlier[1:3]) and added[2] >= 0.05 and later[0][0] > later[0][1] and earlier[0][0] > earlier[0][1] and earlier[3][0] > earlier[3][1]):
         problems.append('the comparison with RAG does not read as described')
     count = lambda rows: sum(x['right'] for x in rows)
     empty = lambda form: sum(not x['text'].strip() for x in rag[form])
@@ -430,9 +432,13 @@ def measure() -> tuple:
         server('Plain RAG, text of 8 windows, two-shot (first measurement, see below)', 'rag_8_two_shot'),
         server('Text of the evidence pages only, chat template (upper reference)', 'evidence_text'),
         paged('Experiment: TAT-KV plus the text of 3 windows, two-shot', both['kv_and_text_3'], [r.reread[i, 'kv_and_text_3'] for i in chosen]),
+        paged('Experiment: TAT-KV plus the text of 8 windows, chat template', both['kv_and_text_8_chat'], [r.reread[i, 'kv_and_text_8_chat'] for i in chosen]),
         '',
         '- **8 windows of text beat the paged KV:** %d questions were answered correctly only by RAG, %d only by TAT-KV (two-sided sign test, p = %.4f after Holm correction for 2 comparisons). With 3 windows no difference could be shown (%d vs %d, p = %.2f; difference %+.1f points, 95%% CI %+.1f to %+.1f, not corrected). TAT-KV is the two-shot result here, RAG used the chat template.' % (
             *later[0][:2], p_later[0], *later[1][:2], p_later[1], 100 * (later[1][0] - later[1][1]) / len(ids), *(100 * x for x in paired_interval(*later[1][:2], len(ids)))),
+        '- **Adding the same 8 windows of text to the saved context showed no significant advantage over plain RAG.** With the 1M-token session open and the KV of 64 windows fetched, the prompt of plain RAG gave %d of %d, plain RAG alone %d. %d questions were answered correctly only with the session, %d only without it (two-sided sign test, p = %.1f; difference %+.1f points, 95%% CI %+.1f to %+.1f). Mean engine time to first token was %.2f s. The RAG server reported %.2f s of prompt processing. The two runs also differ in the KV type (Q4_0 and F16) and in the program, so this compares the complete setups. It was measured after the RAG results were known.' % (
+            count(both['kv_and_text_8_chat']), len(ids), count(rag['rag_8']), *added, 100 * (added[0] - added[1]) / len(ids), *(100 * x for x in paired_interval(*added[:2], len(ids))),
+            sum(x['first_word_seconds'] for x in both['kv_and_text_8_chat']) / len(ids), sum(x['prompt_ms'] for x in rag['rag_8']) / len(ids) / 1000),
         '- **The same 64 windows as text also beat their KV:** %d vs %d (both two-shot), p = %.4f (Holm, 4 comparisons).' % (*earlier[0][:2], p_earlier[0]),
         '- **Finding the pages is not enough.** %d of the %d wrong answers of TAT-KV came although all evidence pages had been loaded. Given the text of the evidence pages and up to two neighboring pages on each side, the model answered %d of %d with the chat template; given only the KV of the same pages, %d with the two-shot prompt. The cause is not established.' % (
             *missed(whole, *FAR), count(rag['evidence_text']), len(ids), r.count(whole, 'evidence_only', *FAR)[0]),
@@ -472,6 +478,7 @@ def measure() -> tuple:
         '%.0f min, once per context' % (engine[whole]['read_seconds'] / 60),
         '%.2f s in the engine' % mean[whole],
         'plain RAG with 8 windows of text got %d of %d right, TAT-KV %d' % (count(rag['rag_8']), len(ids), far[0]),
+        'With the same text added to the saved session, it got %d.' % count(both['kv_and_text_8_chat']),
         'Its peak VRAM was %.2f GiB' % max(x['local_vram_peak_gib'] for x in load('runs/1048576-rag.json')['runs']),
         'Questions with evidence in two places: %d/%d.' % r.count(half, 'examples', 'two_places_524288'),
         '%s answer that was scored as correct was judged wrong' % (overruled or 'No'),

@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RAG, REREAD = 'runs/1048576-rag.json', 'runs/1048576-reread.json'
+RAG, REREAD, ADDED = 'runs/1048576-rag.json', 'runs/1048576-reread.json', 'runs/1048576-reread-chat.json'
 HALF, WHOLE = 'runs/524288-answers.json', 'runs/1048576-answers.json'
 
 
@@ -93,6 +93,11 @@ CASES = [
     ('another peak of VRAM with RAG', RAG, lambda j: j['runs'][1].update(local_vram_peak_gib=9.0)),
     ('an answer of the experiment is missing', REREAD, drop(form='text_3_only')),
     ('a result of the experiment was changed', REREAD, change({'right': True}, form='kv_and_text_3', right=False)),
+    ('an answer of the second experiment is missing', ADDED, drop(form='kv_and_text_8_chat')),
+    ('an answer of the second experiment is listed twice', ADDED, double(form='kv_and_text_8_chat')),
+    ('a wrong answer of the second experiment is recorded as right', ADDED, change({'right': True}, form='kv_and_text_8_chat', right=False)),
+    ('the text of an answer of the second experiment was changed', ADDED, change({'text': 'unknown\n'}, form='kv_and_text_8_chat', right=True)),
+    ('another time of the second experiment', ADDED, change({'first_word_seconds': 90.0}, form='kv_and_text_8_chat')),
     ('another throughput', 'runs/1048576-read.json', lambda j: j['engine_report'].update(words_per_second=900.0)),
     ('another length', 'runs/258048-read.json', lambda j: j['engine_report']['args'].update(prefix=262144)),
     ('another peak of VRAM', 'runs/1048576-open.json', lambda j: j['measured_by_launcher'].update(local_vram_peak_gib=9.5)),
@@ -106,6 +111,8 @@ CASES = [
     ('a number in README.md was changed', None, ('159/198', '169/198')),
     ('a number in the notes of README.md was changed', None, ('peaked at 11.6 GiB', 'peaked at 11.0 GiB')),
     ('a number of the comparison with RAG was changed', None, ('got 181 of 198', 'got 151 of 198')),
+    ('a number of the second experiment was changed', None, ('gave 180 of 198', 'gave 190 of 198')),
+    ('the same number in the limitations was changed', None, ('saved session, it got 180', 'saved session, it got 190')),
     ('a marker in README.md is missing', None, ('<!-- details:end -->', '')),
 ]
 
