@@ -1,0 +1,39 @@
+{
+ "what": "The first tokens of the measured text, prefilled with the same engine and three builds of llama.cpp. own: our own build, used for most measurements. release: the release package. patched: the source of the release with the patch in llama.cpp-patch, and its switches.",
+ "finished": "2026-12-29 23:11:33",
+ "builds": {
+  "own": {
+   "tokens": 45056,
+   "read_seconds": 60.32418440002948,
+   "tokens_per_second": 746.8977898021607,
+   "dll_manifest_sha256": "5cb894172f5215e2e40776adff09b3e482959625033c06db7a038914930716e1",
+   "engine_sha256": "3c9230726cae025327f59af4c439ee6322a341f037c6784ceed11533b68e7e23",
+   "tokens_sha256": "c6458c1240350a405dfd109a8ed7ea8b6eee4237fbb48c1375268bb7fcaeb44a",
+   "pages_sha256": "565e67228f4c8c3b89246d28a0a3a4fe7a0818d9915e9422b02183c8bc5bef0d",
+   "recurrent_sha256": "0c013d8e89cf7cc178c057a5164a36295aedfc7c4c8860571b722db9ccaad503",
+   "prefill_logits_sha256": null
+  },
+  "release": {
+   "tokens": 45056,
+   "read_seconds": 60.39445119979791,
+   "tokens_per_second": 746.0288007410649,
+   "dll_manifest_sha256": "b81ad29b1bf1492f5049cd28d01fd63c4e32cb98417764f83695a6c2896a8f4d",
+   "engine_sha256": "3c9230726cae025327f59af4c439ee6322a341f037c6784ceed11533b68e7e23",
+   "tokens_sha256": "c6458c1240350a405dfd109a8ed7ea8b6eee4237fbb48c1375268bb7fcaeb44a",
+   "pages_sha256": "565e67228f4c8c3b89246d28a0a3a4fe7a0818d9915e9422b02183c8bc5bef0d",
+   "recurrent_sha256": "0c013d8e89cf7cc178c057a5164a36295aedfc7c4c8860571b722db9ccaad503",
+   "prefill_logits_sha256": null
+  },
+  "patched": {
+   "tokens": 45056,
+   "read_seconds": 56.20044109993614,
+   "tokens_per_second": 801.7018926929951,
+   "dll_manifest_sha256": "886090c6b99c91ac719c23b1fe59e9bf845722f7a877788decb757e30076fd4a",
+   "engine_sha256": "3c9230726cae025327f59af4c439ee6322a341f037c6784ceed11533b68e7e23",
+   "tokens_sha256": "c6458c1240350a405dfd109a8ed7ea8b6eee4237fbb48c1375268bb7fcaeb44a",
+   "pages_sha256": "d3a8049e8b219598656e23eec5c9ecc1c305e957af44d8e916d561ae80a2fc91",
+   "recurrent_sha256": "5d59729d3745826b58acf3c193c1ea2e55e99a2c3ef74d0dd7437aa27c6e3d0c",
+   "prefill_logits_sha256": null
+  }
+ }
+}

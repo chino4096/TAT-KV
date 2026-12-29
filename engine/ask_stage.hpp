@@ -196,6 +196,17 @@ struct AskQuestionResult {
     double first_word_seconds = 0.0;
     double words_per_second = 0.0;
 
+    // `--mtp-draft N`: drafting by the NextN head in generation mode
+    bool has_mtp = false;
+    uint64_t mtp_rounds = 0ull;         // computations of the main model after the prompt
+    uint64_t mtp_drafted = 0ull;        // drafted words
+    uint64_t mtp_accepted = 0ull;       // drafted words that were really written
+    double mtp_head_seconds = 0.0;      // time of the head (inside compute_seconds)
+    uint64_t mtp_text_rounds = 0ull;    // rounds whose drafts were copied from the text
+    uint64_t mtp_text_drafted = 0ull;
+    uint64_t mtp_text_accepted = 0ull;
+    uint64_t mtp_loose = 0ull;          // words taken although another word was better
+
     // Pre-question restore stats
     uint64_t restored_slots = 0ull;
     double restore_seconds = 0.0;
@@ -223,6 +234,7 @@ struct AskSessionReport {
     double ask_min_p = 0.0;             // `--ask-min-p` (0 = disabled)
     double ask_presence_penalty = 0.0;  // `--ask-presence-penalty` (0 = disabled)
     bool emit_pos_squeeze = false;      // emit per-question `pos_squeeze` ONLY when active
+    int32_t mtp_draft = 0;              // `--mtp-draft` (emitted ONLY when > 0)
 
     std::string baseline_recurrent_sha256;
     std::string baseline_shelf_sha256;
@@ -693,6 +705,7 @@ struct AskStdinLimits {
     const std::vector<uint8_t> * base_pinned = nullptr;  // 1 = pinned for the whole run (scaffold)
     uint32_t text_m = 0u;          // pages that one word step can bring in by text search
     uint32_t attn_m = 0u;          // pages that one word step can bring in by attention search
+    int32_t mtp_draft = 0;         // `--mtp-draft`: written answers must use search=none when > 0
 };
 
 // Names that Windows keeps for devices: a file `NUL.gen.json` cannot be created.
@@ -778,6 +791,10 @@ inline bool accept_ask_stdin_line(
     }
     if (pool_search_uses_attn(q.effective_search) && !lim.attn_ready) {
         err = "question '" + q.id + "' asks for attention search, which was not prepared (see --search)";
+        return false;
+    }
+    if (lim.mtp_draft > 0 && q.is_generation() && q.effective_search != PoolSearchMode::kNone) {
+        err = "--mtp-draft > 0: question '" + q.id + "' must use search=none";
         return false;
     }
     {
@@ -1878,6 +1895,7 @@ inline bool append_ask_question_json(
     std::ostringstream & js,
     const AskQuestionResult & q,
     bool emit_pos_squeeze,
+    int32_t mtp_draft,
     std::string & err
 ) {
     auto jstr = [](const std::string & s) -> std::string {
@@ -1984,8 +2002,18 @@ inline bool append_ask_question_json(
        << "\"audit\":" << jdbl(q.audit_seconds)
        << "},"
        << "\"first_word_seconds\":" << jdbl(q.first_word_seconds) << ","
-       << "\"words_per_second\":" << jdbl(q.words_per_second) << ","
-       << "\"restored_slots\":" << q.restored_slots << ","
+       << "\"words_per_second\":" << jdbl(q.words_per_second) << ",";
+    if (mtp_draft > 0) {
+        if (q.has_mtp) {
+            js << "\"mtp\":{\"rounds\":" << q.mtp_rounds << ",\"drafted\":" << q.mtp_drafted
+               << ",\"accepted\":" << q.mtp_accepted << ",\"head_seconds\":" << jdbl(q.mtp_head_seconds)
+                       << ",\"text_rounds\":" << q.mtp_text_rounds << ",\"text_drafted\":" << q.mtp_text_drafted
+                       << ",\"text_accepted\":" << q.mtp_text_accepted << ",\"loose\":" << q.mtp_loose << "},";
+        } else {
+            js << "\"mtp\":null,";
+        }
+    }
+    js << "\"restored_slots\":" << q.restored_slots << ","
        << "\"restore_seconds\":" << jdbl(q.restore_seconds) << ","
        << "\"restore_checked\":" << (q.restore_checked ? "true" : "false")
        << "}";
@@ -2027,6 +2055,9 @@ inline bool build_ask_json(
            << "\"ask_stops_sha256\":" << jopt_str(rep.ask_stops_sha256) << ","
            << "\"ask_limit_s\":" << jdbl(rep.ask_limit_s) << ","
            << "\"ask_batch_nosearch\":" << (rep.ask_batch_nosearch ? "true" : "false") << ",";
+        if (rep.mtp_draft > 0) {
+            js << "\"mtp_draft\":" << rep.mtp_draft << ",";
+        }
         if (rep.ask_top_k != 0 || rep.ask_min_p != 0.0 || rep.ask_presence_penalty != 0.0) {
             js << "\"ask_top_k\":" << rep.ask_top_k << ","
                << "\"ask_min_p\":" << jdbl(rep.ask_min_p) << ","
@@ -2044,7 +2075,7 @@ inline bool build_ask_json(
 
         for (size_t qi = 0u; qi < rep.questions.size(); qi++) {
             if (qi) js << ',';
-            if (!append_ask_question_json(js, rep.questions[qi], rep.emit_pos_squeeze, err)) {
+            if (!append_ask_question_json(js, rep.questions[qi], rep.emit_pos_squeeze, rep.mtp_draft, err)) {
                 return false;
             }
         }
@@ -3059,6 +3090,51 @@ inline bool run_ask_stage_self_tests(std::string & err) {
         if (!accept_ask_stdin_line("QB\t1,2\t3,4\t0\t0\t0\t0\t1\ttext\t0", lim, seen, bq, berr) || bq.is_generation()) {
             err = "stage4 selftest 9S scoring line refused: " + berr;
             return false;
+        }
+        // with drafts a written answer must use search=none (also when the search comes from the default); scoring may search
+        lim.mtp_draft = 2;
+        lim.default_search = PoolSearchMode::kText;
+        const size_t n_seen = seen.size();
+        for (const char * bad_line : {"M1\t1,2\t-\t0\t2\t7\t0\t1\ttext\t0", "M1\t1,2\t-\t0\t2\t7\t0\t1\tdefault\t0"}) {
+            if (accept_ask_stdin_line(bad_line, lim, seen, bq, berr) ||
+                berr.find("search=none") == std::string::npos || seen.size() != n_seen) {
+                err = "stage4 selftest 9S drafts: a line with a search was accepted: " + berr;
+                return false;
+            }
+        }
+        if (!accept_ask_stdin_line("M1\t1,2\t-\t0\t2\t7\t0\t1\tnone\t0", lim, seen, bq, berr) || !bq.is_generation() ||
+            !accept_ask_stdin_line("M2\t1,2\t3,4\t0\t0\t0\t0\t1\ttext\t0", lim, seen, bq, berr) || bq.is_generation()) {
+            err = "stage4 selftest 9S drafts: a good line was refused: " + berr;
+            return false;
+        }
+    }
+
+    // 9W: the draft counts of a question are the same in `ask.json` and in the `@@ANS` line, and appear only with `--mtp-draft > 0`
+    {
+        AskQuestionResult qr;
+        qr.id = "M1"; qr.mode = "gen"; qr.search = "none"; qr.search_spec = "none";
+        qr.has_mtp = true; qr.mtp_rounds = 3ull; qr.mtp_drafted = 6ull; qr.mtp_accepted = 4ull; qr.mtp_head_seconds = 0.5;
+        const std::string want = "\"mtp\":{\"rounds\":3,\"drafted\":6,\"accepted\":4,\"head_seconds\":" + x13_gen::json_format_double(0.5) + ",\"text_rounds\":0,\"text_drafted\":0,\"text_accepted\":0,\"loose\":0},";
+        AskSessionReport rep;
+        rep.questions.push_back(qr);
+        for (const int32_t n : {0, 2}) {
+            for (const bool drafted : {false, true}) {
+                rep.mtp_draft = n;
+                rep.questions[0].has_mtp = drafted;
+                std::ostringstream one;
+                std::string all;
+                if (!append_ask_question_json(one, rep.questions[0], false, n, err) || !build_ask_json(rep, all, err)) {
+                    err = "stage4 selftest 9W: " + err;
+                    return false;
+                }
+                const std::string part = n == 0 ? "" : (drafted ? want : "\"mtp\":null,");
+                const bool named = one.str().find("\"mtp\"") != std::string::npos;
+                if (named != (n > 0) || one.str().find(part) == std::string::npos || all.find(one.str()) == std::string::npos ||
+                    (all.find("\"mtp_draft\":2,") != std::string::npos) != (n > 0)) {
+                    err = "stage4 selftest 9W: wrong draft counts: " + one.str();
+                    return false;
+                }
+            }
         }
     }
 

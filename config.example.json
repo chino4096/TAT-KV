@@ -4,6 +4,7 @@
   "library_dir": "C:/llama/bin",
   "manifest": "C:/llama/dev/MANIFEST.json",
   "extra_path": [],
+  "environment": {},
   "device": "ROCm0",
   "gpu_layers": 99,
   "ram_gib": 2,

@@ -10,7 +10,7 @@ import collections
 import math
 import re
 import struct
-from typing import Iterable, List, Sequence
+from typing import Iterable, List, Optional, Sequence
 
 PAGE = 64       # tokens per page
 SINK = 2        # the first pages always stay on the GPU
@@ -125,6 +125,35 @@ def read_gguf_vocabulary(path: str) -> List[bytes]:
     return out
 
 
+def read_gguf_nextn_layers(path: str) -> int:
+    """How many NextN (MTP) layers the header of a GGUF model file declares. 0: there is no head to draft with."""
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    with open(path, 'rb') as f:
+        def number(size: int) -> int:
+            return int.from_bytes(f.read(size), 'little')
+
+        if f.read(4) != b'GGUF' or number(4) not in (2, 3):
+            raise ValueError('not a GGUF v2/v3 file: ' + path)
+        number(8)                                # number of tensors
+        for _ in range(number(8)):
+            key = f.read(number(8))
+            kind = number(4)
+            if kind == 8:
+                f.seek(number(8), 1)
+            elif kind == 9:
+                item, count = number(4), number(8)
+                if item == 8:
+                    for _ in range(count):
+                        f.seek(number(8), 1)
+                else:
+                    f.seek(sizes[item] * count, 1)
+            elif key.endswith(b'.nextn_predict_layers'):
+                return number(sizes[kind])
+            else:
+                f.seek(sizes[kind], 1)
+    return 0
+
+
 def page_texts(tokens: Sequence[int], vocabulary: Sequence[bytes]) -> List[str]:
     """The text of every page. A character that is split between two pages belongs to the page where it starts."""
     if len(tokens) % PAGE:
@@ -159,8 +188,9 @@ class WordSearch:
                 self.postings[g].append((p, f))
         self.mean = sum(self.length) / self.n
 
-    def rank(self, question: str, count: int) -> List[int]:
-        """The middle pages of the best windows, best first (never the always-kept first and last pages)."""
+    def rank(self, question: str, count: int, recent: Optional[int] = None) -> List[int]:
+        """The middle pages of the best windows, best first. The first pages and the `recent` last ones (always on the GPU) are left out; recent=0 searches up to the end."""
+        recent = self.recent if recent is None else recent
         score = [0.0] * self.n
         for g in sorted(set(grams(question))):
             hits = self.postings.get(g)
@@ -169,7 +199,7 @@ class WordSearch:
             weight = math.log(1 + (self.n - len(hits) + 0.5) / (len(hits) + 0.5))
             for p, f in hits:
                 score[p] += weight * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * self.length[p] / self.mean))
-        return sorted(range(SINK, self.n - self.recent), key=lambda p: (-score[p], p))[:count]
+        return sorted(range(SINK, self.n - recent), key=lambda p: (-score[p], p))[:count]
 
 
 def page_ranges(pages: Iterable[int]) -> str:

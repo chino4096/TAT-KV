@@ -1,3 +1,4 @@
 * text=auto
 *.cmd text eol=crlf
+*.patch -text
 *.png binary

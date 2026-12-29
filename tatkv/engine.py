@@ -27,20 +27,26 @@ def free_ram_gib() -> float:
     return s.free / 2 ** 30
 
 
+def environment_of(config: dict) -> Dict[str, str]:
+    """The environment for the programs that load llama.cpp: the switches of the config file, and the folders of the libraries first in PATH."""
+    env = dict(os.environ)
+    env.update(config.get('environment', {}))                  # switches of a patched llama.cpp
+    env['PATH'] = os.pathsep.join(str(x) for x in [config['library_dir'], *config.get('extra_path', []), env.get('PATH', '')])
+    return env
+
+
 class Engine:
     """One running engine. Use it in a `with` block: leaving the block ends the program."""
 
     def __init__(self, config: dict, arguments: Sequence[str], log: Path, stdin: bool) -> None:
         library = Path(config['library_dir'])
-        env = dict(os.environ)
-        env['PATH'] = os.pathsep.join([str(library)] + [str(x) for x in config.get('extra_path', [])] + [env.get('PATH', '')])
         self._log_path = log
         self._log = open(log, 'wb')
         self._last = collections.deque(maxlen=12)
         command = [config['engine'], '--model', config['model'], '--dll-dir', str(library), '--manifest', config['manifest'],
                    '--device', config['device'], '--ngl', str(config['gpu_layers'])] + [str(a) for a in arguments]
         # An own process group: Ctrl+C stops the front end, which then closes the engine in an orderly way.
-        self.process = subprocess.Popen(command, cwd=library, env=env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+        self.process = subprocess.Popen(command, cwd=library, env=environment_of(config), stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=self._log, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
         self._ready = False
 
@@ -71,7 +77,8 @@ class Engine:
         code = self.process.wait()
         self._log.flush()
         tail = Path(self._log_path).read_text('utf-8', 'replace').strip().splitlines()[-4:]
-        return 'the engine ended (code %s)\n%s\nlog: %s' % (code, '\n'.join(tail), self._log_path)
+        hint = '\ndrafting failed (NextN/MTP head): --draft 0 asks without it' if any(x.startswith('ERROR') and 'MTP_' in x for x in tail) else ''
+        return 'the engine ended (code %s)\n%s\nlog: %s%s' % (code, '\n'.join(tail), self._log_path, hint)
 
     def written_bytes(self) -> int:
         """Bytes the engine has written to disk so far (the page file has its full size from the start)."""
@@ -133,7 +140,7 @@ def tokenize_file(config: dict, path: Path) -> List[int]:
     """Token ids of a UTF-8 text file (llama-tokenize from the same build). Text that looks like a control token stays text."""
     tool = Path(config['library_dir']) / 'llama-tokenize.exe'
     done = subprocess.run([str(tool), '-m', config['model'], '-f', str(path), '--ids', '--no-bos', '--no-parse-special', '--log-disable'],
-                          cwd=tool.parent, stdin=subprocess.DEVNULL, capture_output=True)
+                          cwd=tool.parent, env=environment_of(config), stdin=subprocess.DEVNULL, capture_output=True)
     found = re.search(rb'\[([0-9,\s]*)\]', done.stdout)
     if done.returncode or not found:
         raise EngineError('llama-tokenize failed (code %d): %s' % (done.returncode, done.stderr.decode('utf-8', 'replace')[-400:]))

@@ -1,6 +1,6 @@
-"""Draws the two charts of README.md as SVG, straight from the records in receipts/.
+"""Draws the charts of README.md as SVG, straight from the records in receipts/.
 
-    python docs/charts.py        writes docs/vram.svg and docs/prefill-and-accuracy.svg
+    python docs/charts.py        writes docs/vram.svg, docs/prefill-and-accuracy.svg and docs/decode.svg
 """
 from __future__ import annotations
 
@@ -24,8 +24,9 @@ class Drawing:
         self.parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d" role="img" aria-label="%s" font-family="%s">' % (
             width, height, width, height, escape(label, True), escape(FONT, True)), '<rect width="100%%" height="100%%" fill="%s"/>' % PAPER]
 
-    def text(self, x: float, y: float, s: str, size: int = 18, fill: str = INK, anchor: str = 'start', weight: int = 400) -> None:
-        self.parts.append('<text x="%.1f" y="%.1f" font-size="%d" fill="%s" text-anchor="%s" font-weight="%d">%s</text>' % (x, y, size, fill, anchor, weight, escape(s)))
+    def text(self, x: float, y: float, s: str, size: int = 18, fill: str = INK, anchor: str = 'start', weight: int = 400, halo: bool = False) -> None:
+        self.parts.append('<text x="%.1f" y="%.1f" font-size="%d" fill="%s" text-anchor="%s" font-weight="%d"%s>%s</text>' % (
+            x, y, size, fill, anchor, weight, ' stroke="%s" stroke-width="6" paint-order="stroke"' % PAPER if halo else '', escape(s)))
 
     def line(self, points, color: str, width: float = 1, dash: str = '') -> None:
         self.parts.append('<polyline points="%s" fill="none" stroke="%s" stroke-width="%g" stroke-linejoin="round" stroke-linecap="%s"%s/>' % (
@@ -78,10 +79,8 @@ def gpu_memory(n: dict) -> None:
     d.save('vram.svg')
 
 
-def speed_and_answers(n: dict) -> None:
-    d = Drawing(1200, 560, 'Prefill throughput and far-context QA accuracy')
-    top, bottom = 150, 440
-
+def panels(d: Drawing, top: float = 150, bottom: float = 440) -> tuple:
+    """Two helpers for charts with columns: one draws the title and the scale of a panel, the other its columns."""
     def panel(left: float, right: float, title: str, note: str, highest: int, step: int, unit: str) -> None:
         d.text(left - 60, 48, title, 24, weight=600)
         d.text(left - 60, 80, note, 17, SECOND)
@@ -95,10 +94,16 @@ def speed_and_answers(n: dict) -> None:
         for i, (value, label, color, lines) in enumerate(items):
             c, h = left + slot * (i + 0.5), (bottom - top) * value / highest
             d.column(c - 18, bottom, bottom - h, 36, color)
-            d.text(c, bottom - h - 12, label, 19, anchor='middle', weight=600)
+            d.text(c, bottom - h - 12, label, 19, anchor='middle', weight=600, halo=value > 0.88 * highest)
             for k, line in enumerate(lines):
                 d.text(c, bottom + 30 + 24 * k, line, 17, SECOND, 'middle')
 
+    return panel, columns
+
+
+def speed_and_answers(n: dict) -> None:
+    d = Drawing(1200, 560, 'Prefill throughput and far-context QA accuracy')
+    panel, columns = panels(d)
     panel(92, 560, 'Prefill throughput holds up', 'tok/s, averaged over the whole context', 800, 200, '')
     columns(92, 560, 800, [(n['speed'][t], '%.0f' % n['speed'][t], BLUE, [format(t, ','), 'tokens']) for t in verify.LENGTHS])
     panel(700, 1168, 'Accuracy comes from the fetched KV', 'Far-context QA, greedy decoding, scored automatically', 100, 25, '%')
@@ -110,9 +115,23 @@ def speed_and_answers(n: dict) -> None:
     d.save('prefill-and-accuracy.svg')
 
 
+def decode(n: dict) -> None:
+    d = Drawing(1200, 560, 'Decode throughput and far-context QA accuracy of the settings of ask')
+    panel, columns = panels(d)
+    names = {'v01': ['settings', 'of v0.1'], 'plain': ['v0.2,', 'release'], 'strict': ['strict,', 'patched'], 'default': ['v0.2,', 'patched']}
+    panel(92, 560, 'Decode at 1,048,576 tokens', 'tok/s after the first token; llama.cpp as released, or patched', 120, 30, '')
+    columns(92, 560, 120, [(n['decode'][k][0], '%.0f' % n['decode'][k][0], BLUE, names[k]) for k in names])
+    panel(700, 1168, 'Far questions right', '198 questions; v0.2 and plain RAG also read the text of 8 windows', 100, 25, '%')
+    percent = lambda right: 100 * right / n['far'][1]
+    columns(700, 1168, 100, [(percent(n['decode'][k][1]), '%.0f%%' % percent(n['decode'][k][1]), BLUE, names[k]) for k in names]
+            + [(percent(n['rag']), '%.0f%%' % percent(n['rag']), ORANGE, ['plain RAG,', '8 windows'])])
+    d.save('decode.svg')
+
+
 if __name__ == '__main__':
     numbers, _, problems = verify.measure()
     if problems:
         sys.exit('\n'.join(problems))
     gpu_memory(numbers)
     speed_and_answers(numbers)
+    decode(numbers)

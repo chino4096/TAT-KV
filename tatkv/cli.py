@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 import shutil
 import sys
 import threading
@@ -20,12 +22,24 @@ ROOT = Path(__file__).resolve().parent.parent
 MAX_TOKENS = 1048576            # the longest text that was measured
 NATIVE = 262144                 # the model was trained up to here; longer texts need the position squeeze
 QUESTION_ROOM = 8192            # tokens kept free for a question and its answer
-# The sizes that were measured. A settings file may change them with "geometry" (made for small tests).
+# The sizes of a session, as measured. `ask` takes them from the saved session, so a change here counts for the next `read`.
+# A settings file may change them with "geometry" (made for small tests).
 GEOMETRY = dict(pool_pages=512, window_pages=T.WINDOW, scaffold_pages=58, ctx=40960, batch=128, chunk=2048)
+# `ask` opens the session with fewer page slots: the fewer cells are in use, the faster a token is computed.
+ASK_POOL = 208                  # the scaffold (58), the first pages (2) and 64 places of 3 pages; neighbours overlap, and the measured questions needed at most 205
+ASK_ROOM = 4096                 # cells for one question and its answer
+DRAFT = 4                       # tokens drafted ahead in one round, by the NextN (MTP) head of the model or copied from the prompt
+LOOKUP = 3                      # copy the draft from the prompt or the answer so far when at least this many tokens repeat
+ACCEPT = 0.2                    # keep a drafted token when its probability is at least this part of the best token's (never for tokens with digits)
+COMMON = 16384                  # the drafting head may always choose from this many first tokens of the vocabulary (the most common ones), and from those of the text
+LLAMA = 'llama.dll' if os.name == 'nt' else 'libllama.so'
+AS_TEXT = 8                     # the best places are also put before the question as text, not only as cached KV
 PAGE_BYTES = 16 * 73728         # keys and values of one page, 16 layers
 
 # The chat form of the model (Qwen style), with an empty thinking part. A plain "Question: ... Answer:" ends at once without a word.
-CHAT = '\n\n<|im_start|>user\n{instruction}\n{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+HEAD = '<|im_start|>user\n'
+TAIL = '\n\n{instruction}\n{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'      # after the passages
+CHAT = '\n\n' + HEAD + TAIL[2:]                                                                       # without passages
 
 SAY = {
     'ja': dict(
@@ -57,6 +71,9 @@ def load_config(path: Optional[str]) -> dict:
     c.setdefault('device', 'ROCm0')
     c.setdefault('gpu_layers', 99)
     c.setdefault('language', 'ja')
+    environment = c.setdefault('environment', {})
+    if not isinstance(environment, dict) or not all(isinstance(v, str) for v in environment.values()):
+        fail('"environment" in %s must be names and values, both in quotes' % file)
     return c
 
 
@@ -64,8 +81,46 @@ def squeeze_arguments(prefix: int) -> List[str]:
     """Texts beyond the trained length: far pages are moved closer so that no distance exceeds what the model knows."""
     if prefix <= NATIVE:
         return []
-    far = math.ceil((prefix + QUESTION_ROOM) / 1024) * 1024
+    far = math.ceil((prefix + max(QUESTION_ROOM, prefix // 64)) / 1024) * 1024          # as measured: 532,480 for 524,288 tokens, 1,064,960 for 1,048,576
     return ['--pos-squeeze-max', str(far), '--pos-squeeze-t1', '65536', '--pos-squeeze-t2', '131072']
+
+
+def ask_geometry(saved: Dict[str, int], pool: Optional[int]) -> Dict[str, int]:
+    """The sizes for `ask`: those of the saved session, with fewer page slots and only the cells that these need."""
+    if pool is None:
+        pool = min(ASK_POOL, saved['pool_pages'])
+    least = saved['scaffold_pages'] + T.SINK + 3
+    if not least <= pool <= saved['pool_pages']:
+        fail('--pool-pages must be from %d to %d for this session' % (least, saved['pool_pages']))
+    if pool == saved['pool_pages']:
+        return dict(saved)
+    cells = (pool + saved['window_pages']) * T.PAGE + ASK_ROOM
+    return dict(saved, pool_pages=pool, ctx=-(-cells // 256) * 256)       # llama.cpp counts cells in steps of 256
+
+
+def check_drafting(tokens: int, model: str) -> None:
+    """Stops before the engine is started when the model file cannot draft. Nothing is switched off silently."""
+    if not 0 <= tokens <= 8:
+        fail('--draft must be from 0 to 8')
+    if tokens:
+        layers = T.read_gguf_nextn_layers(model)
+        if layers != 1:
+            fail('drafting needs a model file with one NextN (MTP) layer, this one has %d: %s\nUse --draft 0 to ask without drafting.' % (layers, model))
+
+
+def is_patched(config: dict) -> bool:
+    """Is this the llama.cpp with the patch of this repository? Only that one can draft from a list of tokens and make all drafts in one graph: the release stops with an assertion there."""
+    return b'llama_mtp_set_draft_vocab' in Path(config['library_dir'], LLAMA).read_bytes()
+
+
+def check_libraries(session: Path, manifest: str, allowed: bool) -> List[str]:
+    """A session belongs to the libraries that it was saved with. Others compute slightly different numbers, so opening it with them has to be asked for."""
+    saved = json.loads((session / 'session.json').read_text('utf-8'))['dll_manifest_sha256'].lower()
+    if saved == hashlib.sha256(Path(manifest).read_bytes()).hexdigest():
+        return []
+    if not allowed:
+        fail('this text was saved with other llama.cpp libraries than the ones in the settings file.\nOpen it anyway with --other-libraries, or read the text again.')
+    return ['--session-other-dll', '1']
 
 
 def common_arguments(tokens: Path, scaffold: Path, prefix: int, g: Dict[str, int], out: Path) -> List[str]:
@@ -92,15 +147,29 @@ class Book:
         tokens = np.fromfile(self.session / 'tokens.i32', '<i4')
         if len(tokens) != self.prefix:
             fail('tokens.i32 does not belong to this text')
-        self.pages = T.page_texts(tokens.tolist(), T.read_gguf_vocabulary(config['model']))
+        self.tokens = tokens
+        self.vocabulary = T.read_gguf_vocabulary(config['model'])
+        self.pages = T.page_texts(tokens.tolist(), self.vocabulary)
+        self.blank = [self.vocabulary.index(b'\n\n')] if b'\n\n' in self.vocabulary else [self.vocabulary.index(b'\n')] * 2      # an empty line
         self.search = T.WordSearch(self.pages, self.geometry['window_pages'])
+
+    def draft_list(self, config: dict) -> Path:
+        """A file with the tokens that the drafting head may choose from: a short list makes a draft cheaper. A token outside of it is never drafted, but the model itself can still write it."""
+        file = self.folder / 'draft.i32'
+        if not file.exists():
+            vocabulary = T.read_gguf_vocabulary(config['model'])
+            ends = [vocabulary.index(x) for x in (b'<|endoftext|>', b'<|im_start|>', b'<|im_end|>') if x in vocabulary]
+            text = np.fromfile(self.session / 'tokens.i32', '<i4')
+            np.unique(np.concatenate([text, np.arange(min(COMMON, len(vocabulary))), np.array(ends, int)])).astype('<i4').tofile(file)
+        return file
 
     def last_page(self) -> int:
         return self.prefix // T.PAGE - self.geometry['window_pages'] - 1
 
-    def find(self, question: str, count: int) -> List[Set[int]]:
-        """The pages of the best windows, best window first, as many as fit into the GPU pool."""
-        room = self.geometry['pool_pages'] - self.geometry['scaffold_pages'] - T.SINK - self.geometry['window_pages']
+    def find(self, question: str, count: int, as_text: int = 0) -> Tuple[List[Set[int]], List[Set[int]]]:
+        """(pages whose KV is fetched, pages that are read again as text), both as windows, best first.
+        The KV windows are as many as fit into the GPU pool; the last pages are on the GPU anyway. The text windows come from the whole text."""
+        room = self.geometry['pool_pages'] - self.geometry['scaffold_pages'] - T.SINK      # the last pages have cells of their own
         found: List[Set[int]] = []
         loaded: Set[int] = set()
         for p in self.search.rank(question, count):
@@ -109,7 +178,26 @@ class Book:
                 break
             loaded |= window
             found.append(window)
-        return found
+        last = self.prefix // T.PAGE - 1
+        return found, [{q for q in (p - 1, p, p + 1) if T.SINK <= q <= last} for p in (self.search.rank(question, as_text, 0) if as_text else [])]
+
+    def passages(self, pages: Set[int]) -> List[int]:
+        """The tokens of these pages in the order of the text. Neighbours are joined, others are separated by an empty line; cut characters at the edges are dropped."""
+        text = lambda ids: b''.join(self.vocabulary[i] for i in ids).decode('utf-8', 'replace')
+        out: List[int] = []
+        run: List[int] = []
+        for p in [*sorted(pages), None]:
+            if run and (p is None or p != run[-1] + 1):
+                ids = self.tokens[run[0] * T.PAGE:(run[-1] + 1) * T.PAGE].tolist()
+                while text(ids[:4]).startswith('\ufffd'):
+                    ids = ids[1:]
+                while text(ids[-4:]).endswith('\ufffd'):
+                    ids = ids[:-1]
+                out += (self.blank if out else []) + ids
+                run = []
+            if p is not None:
+                run.append(p)
+        return out
 
     def evidence(self, answer: str, found: Sequence[Set[int]]) -> Tuple[bool, float, str]:
         """(a match was found, position in the text 0..1, excerpt). Compares letters and digits after normalisation."""
@@ -184,7 +272,7 @@ def command_read(args: argparse.Namespace, config: dict) -> int:
         if code:
             fail(engine.failure())
     info = dict(title=source.stem, source=source.name, tokens=prefix, text_tokens=len(ids), created=time.strftime('%Y-%m-%d %H:%M:%S'),
-                language=language, geometry=g, version='0.1')
+                language=language, geometry=g, version='0.2')
     (folder / 'book.json').write_text(json.dumps(info, ensure_ascii=False, indent=1), 'utf-8')
     tokens.unlink()
     print('%s: %.0f s' % (say['read'], time.time() - start))
@@ -194,27 +282,47 @@ def command_read(args: argparse.Namespace, config: dict) -> int:
 # ---------------------------------------------------------------- ask
 def answer(engine: Engine, book: Book, config: dict, say: Dict, name: str, question: str, args: argparse.Namespace) -> dict:
     start = time.time()
-    found = book.find(question, args.places)
+    found, again = book.find(question, args.places, args.as_text)
     pages = T.page_ranges(set().union(*found))
     show = (lambda s: None) if args.json else (lambda s: print(s, end='', flush=True))
-    prompt = CHAT.format(instruction=say['prompt'], question=question.replace('<|', '< |'))      # a question cannot end the user's turn
-    r = engine.ask(name, engine.tokenize(prompt), pages, args.max_new, show, squeeze=book.prefix > NATIVE)
+    fill = dict(instruction=say['prompt'], question=question.replace('<|', '< |'))      # a question cannot end the user's turn
+    if again:
+        prompt = book.blank + engine.tokenize(HEAD) + book.passages(set().union(*again)) + engine.tokenize(TAIL.format(**fill))
+    else:
+        prompt = engine.tokenize(CHAT.format(**fill))
+    r = engine.ask(name, prompt, pages, args.max_new, show, squeeze=book.prefix > NATIVE)
     said = r['gen_text'].strip()
-    here, position, excerpt = book.evidence(said, found)
+    here, position, excerpt = book.evidence(said, again + found)
     return dict(question=question, answer=said, seconds=round(time.time() - start, 2), match_found=here, position=round(position, 4),
                 excerpt=excerpt, places=len(found), finished=r['stop_reason'] != 'max_new')
 
 
 def command_ask(args: argparse.Namespace, config: dict) -> int:
     book = Book(Path(args.folder).resolve())
+    saved_pool = book.geometry['pool_pages']
+    if not 0 <= args.accept <= 1:
+        fail('--accept must be from 0 to 1')
+    if args.as_text < 0 or args.places < 1:
+        fail('--as-text must be 0 or more, and --places 1 or more')
+    book.geometry = ask_geometry(book.geometry, args.pool_pages)
+    check_drafting(args.draft, config['model'])
+    other = check_libraries(book.session, config['manifest'], args.other_libraries)
     say = SAY[args.language or book.info.get('language') or config['language']]
     log = book.folder / 'ask-log' / time.strftime('%Y%m%d-%H%M%S')
     log.parent.mkdir(exist_ok=True)
     stops = log.with_suffix('.stops.json')
     stops.write_text(json.dumps({'schema': 'X13-STOPS-v1', 'strings': ['\n']}), 'ascii')
     arguments = common_arguments(book.session / 'tokens.i32', book.scaffold, book.prefix, book.geometry, log) + [
-        '--session-load', str(book.session), '--shelf-ram-limit-gib', str(config.get('ram_gib', 2)), '--ask-stdin', '1', '--ask-max-cells', '4096',
-        '--ask-stops', str(stops), '--ask-limit-s', '600', '--ask-batch-nosearch', '1'] + squeeze_arguments(book.prefix)
+        '--session-load', str(book.session), '--shelf-ram-limit-gib', str(config.get('ram_gib', 2)), '--ask-stdin', '1', '--ask-max-cells', str(ASK_ROOM),
+        '--ask-stops', str(stops), '--ask-limit-s', '600', '--ask-batch-nosearch', '1'] + squeeze_arguments(book.prefix) + other
+    if book.geometry['pool_pages'] < saved_pool:
+        arguments += ['--session-shrink-pool', '1']
+    if args.draft:
+        arguments += ['--mtp-draft', str(args.draft), '--mtp-lookup-min', str(LOOKUP)]
+        if is_patched(config):
+            arguments += ['--mtp-chain', '1', '--mtp-vocab-file', str(book.draft_list(config))]
+        if args.accept:
+            arguments += ['--mtp-accept-ratio', str(args.accept)]
     start = time.time()
     if not args.json:
         print('%s: %s (%d tokens)' % (say['opening'], book.info['title'], book.info['text_tokens']), flush=True)
@@ -268,8 +376,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     a.add_argument('folder')
     a.add_argument('-q', '--question', action='append', help='ask this and end (can be given more than once)')
     a.add_argument('--json', action='store_true', help='one JSON object per answer')
-    a.add_argument('--places', type=int, default=64, help='how many places of the text (3 pages each) are put before the model')
+    a.add_argument('--places', type=int, default=64, help='how many windows of the text (3 pages each) are fetched as cached KV, best first (default %(default)s; many more need a larger --pool-pages)')
     a.add_argument('--max-new', type=int, default=64, help='longest answer in tokens')
+    a.add_argument('--as-text', type=int, default=AS_TEXT, metavar='N', help='how many of the best windows are also read again as text before the question (default %(default)s, 0 = cached KV only: the first token comes sooner)')
+    a.add_argument('--draft', type=int, default=DRAFT, metavar='N', help='tokens drafted ahead in one round, copied from the prompt or made by the NextN (MTP) head of the model (default %(default)s, 0 = no drafting)')
+    a.add_argument('--accept', type=float, default=ACCEPT, metavar='R', help='also keep a drafted token when its probability is at least R times that of the best token (default %(default)s; larger is stricter; 0 = only the best token, as without drafting)')
+    a.add_argument('--pool-pages', type=int, metavar='N', help='page slots on the GPU while asking (default: %d, or all slots of a session that has fewer)' % ASK_POOL)
+    a.add_argument('--other-libraries', action='store_true', help='open a text that was saved with other llama.cpp libraries than the ones in the settings file')
     for x in (p, r, a):                          # these two may stand before or after the command
         rest = {} if x is p else dict(default=argparse.SUPPRESS)
         x.add_argument('--config', help='settings file (default: config.json next to the tatkv folder)', **rest)

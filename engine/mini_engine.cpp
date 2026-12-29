@@ -64,6 +64,8 @@
 #include "ask_stage.hpp"
 #define X15_SESSION_WITH_LLAMA
 #include "session_store.hpp"
+#include "session_shrink.hpp"
+#include "mtp_stage.hpp"
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "psapi.lib")
@@ -3656,7 +3658,21 @@ bool run_self_tests() {
         }
     }
     std::cout << "selftest_pass 13/13 e8_position_squeeze\n";
-    std::cout << "ALL_SELF_TESTS_PASSED (13/13)\n";
+
+    // 14. draft length planning and the store of rows computed ahead
+    if (!x15_mtp::run_self_tests(err)) {
+        std::cerr << "SELF_TEST_FAIL [14: mtp_stage]: " << err << "\n";
+        return false;
+    }
+    std::cout << "selftest_pass 14/14 mtp_stage\n";
+
+    // 15. reopening a saved session with a smaller pool
+    if (!x15_session::run_session_shrink_self_tests(err)) {
+        std::cerr << "SELF_TEST_FAIL [15: session_shrink]: " << err << "\n";
+        return false;
+    }
+    std::cout << "selftest_pass 15/15 session_shrink\n";
+    std::cout << "ALL_SELF_TESTS_PASSED (15/15)\n";
     return true;
 }
 
@@ -3679,10 +3695,12 @@ void print_usage() {
         << "              [--read-fetch none|text] [--read-text-m 8] [--read-text-lo 1]\n"
         << "              [--shelf-ssd-path <file>] [--shelf-ram-limit-gib 0] [--shelf-max-write-gib 20] [--shelf-keep 0|1]\n"
         << "              [--session-save <new-dir>] [--session-load <dir>] [--session-reload-inplace 0|1] [--session-min-free-gib 30]\n"
+        << "              [--session-shrink-pool 0|1]\n"
         << "              [--ask-file <tsv>] [--ask-stops <json>] [--ask-limit-s 120] [--ask-batch-nosearch 0|1]\n"
         << "              [--ask-stdin 1 --ask-max-cells <N>]  (questions from stdin, one TSV row per line)\n"
         << "              [--ask-top-k <0..1000000>] [--ask-min-p <0..1)] [--ask-presence-penalty <0..2>]\n"
-        << "              [--fault evict-wrong-page|fetch-hide-one|fetch-wrong-bytes|pool-wrong-page|pool-wrong-record|pool-future-q|shelf-ssd-corrupt|ask-skip-slot|ask-skip-recurrent]\n"
+        << "              [--mtp-draft <0..8>]\n"
+        << "              [--fault evict-wrong-page|fetch-hide-one|fetch-wrong-bytes|pool-wrong-page|pool-wrong-record|pool-future-q|shelf-ssd-corrupt|ask-skip-slot|ask-skip-recurrent|mtp-skip-undo]\n"
         << "              [--dll-dir <dir>] [--manifest <MANIFEST.json>]\n"
         << "              [--expected-attn-layers 3,7,...,63] [--expect-recurrent-layers 48]\n";
 }
@@ -3792,6 +3810,14 @@ struct MiniArgs {
     bool has_ask_min_p = false;
     double ask_presence_penalty = 0.0;
     bool has_ask_presence_penalty = false;
+    int32_t mtp_draft = 0;              // words drafted ahead by the NextN head (0 = off)
+    bool has_mtp_draft = false;
+    double mtp_accept_ratio = 0.0;      // greedy only; accept a draft when p(draft) >= ratio * p(best). 0 = exact match only
+    bool mtp_trace = false;             // write ask\\<id>.mtp.tsv (drafts and their probability ratios)
+    bool mtp_probe = false;             // measure only; draft at every place and use none of the drafts
+    bool mtp_chain = false;             // all drafts of a round in one computation (needs a library with chained drafts)
+    std::string mtp_vocab_file;         // int32 token ids (strictly increasing) the head may draft; empty = all
+    uint32_t mtp_lookup_min = 0u;       // copy drafts from the text when at least this many words repeat (0 = off)
 
     bool has_nonzero_ask_sampling() const noexcept {
         return ask_top_k != 0 || ask_min_p != 0.0 || ask_presence_penalty != 0.0;
@@ -3813,6 +3839,8 @@ struct MiniArgs {
     std::string session_load_dir;
     bool session_reload_inplace = false;
     bool has_session_reload_inplace = false;
+    bool session_other_dll = false;     // the session may come from another build of the GPU library (recorded in mini.json)
+    bool session_shrink_pool = false;   // reopen a session with a pool smaller than the one it was saved with
     double session_min_free_gib = x15_session::kDefaultMinFreeGib;
     uint64_t session_min_free_bytes = 30ULL * 1024ULL * 1024ULL * 1024ULL;
     bool has_session_min_free_gib = false;
@@ -3988,6 +4016,7 @@ struct RunReport {
     uint64_t session_pages_in_ram = 0ull;        // e9b: pages copied from pages.bin into the RAM shelf on resume
     double session_pages_in_ram_seconds = 0.0;
     x15_session::SessionRestoreVerifyStats session_verify;
+    x15_session::ShrinkReport session_shrink;    // pool_to stays 0 unless `--session-shrink-pool 1`
     bool session_preserve_prefill_shelf_stats = false;
     bool session_prefill_ssd_active = false;
     uint64_t session_prefill_stored_bytes = 0ull;
@@ -4079,12 +4108,37 @@ std::string build_mini_json(
                    << "\"ask_min_p\":" << json_double(args.ask_min_p) << ","
                    << "\"ask_presence_penalty\":" << json_double(args.ask_presence_penalty) << ",";
             }
+            if (args.mtp_draft > 0) {
+                js << "\"mtp_draft\":" << args.mtp_draft << ",";
+                if (args.mtp_accept_ratio > 0.0) {
+                    js << "\"mtp_accept_ratio\":" << json_double(args.mtp_accept_ratio) << ",";
+                }
+                if (args.mtp_chain) {
+                    js << "\"mtp_chain\":true,";
+                }
+                if (!args.mtp_vocab_file.empty()) {
+                    js << "\"mtp_vocab_file\":" << json_string(args.mtp_vocab_file) << ",\"mtp_vocab_sha256\":"
+                       << json_string(sha256_file(args.mtp_vocab_file)) << ",";
+                }
+                if (args.mtp_lookup_min > 0u) {
+                    js << "\"mtp_lookup_min\":" << args.mtp_lookup_min << ",";
+                }
+                if (args.mtp_probe) {
+                    js << "\"mtp_probe\":true,";
+                }
+            }
         }
         if (args.has_any_session_flag()) {
             js << "\"session_save\":" << (args.session_save_dir.empty() ? "null" : json_string(args.session_save_dir)) << ","
                << "\"session_load\":" << (args.session_load_dir.empty() ? "null" : json_string(args.session_load_dir)) << ","
                << "\"session_reload_inplace\":" << (args.session_reload_inplace ? "true" : "false") << ","
                << "\"session_min_free_gib\":" << json_double(args.session_min_free_gib) << ",";
+            if (args.session_shrink_pool) {
+                js << "\"session_shrink_pool\":true,";
+            }
+            if (args.session_other_dll) {
+                js << "\"session_other_dll\":true,";
+            }
         }
         if (args.attn_rerank_pages > 0) {
             js << "\"attn_rerank_pages\":" << args.attn_rerank_pages << ",";
@@ -4365,6 +4419,9 @@ std::string build_mini_json(
                << "\"ask_min_p\":" << json_double(args.ask_min_p) << ","
                << "\"ask_presence_penalty\":" << json_double(args.ask_presence_penalty) << ",";
         }
+        if (args.mtp_draft > 0) {
+            js << "\"mtp_draft\":" << args.mtp_draft << ",";
+        }
         js << "\"ask_json_file\":" << (rep.s4_ask_json_file.empty() ? "null" : json_string(rep.s4_ask_json_file)) << ","
            << "\"ask_json_sha256\":" << (rep.s4_ask_json_sha256.empty() ? "null" : json_string(rep.s4_ask_json_sha256)) << ","
            << "\"total_questions\":" << rep.s4_total_questions << ","
@@ -4401,8 +4458,19 @@ std::string build_mini_json(
            << "\"verified_pool_slots\":" << rep.session_verify.verified_pool_slots << ","
            << "\"verified_window_cells\":" << rep.session_verify.verified_window_cells << ","
            << "\"verified_recurrent_match\":" << (rep.session_verify.verified_recurrent_match ? "true" : "false") << ","
-           << "\"verified_pos_max\":" << rep.session_verify.verified_pos_max
-           << "}";
+           << "\"verified_pos_max\":" << rep.session_verify.verified_pos_max;
+        if (rep.session_shrink.pool_to > 0u) {
+            js << ",\"shrink_pool\":{"
+               << "\"from\":" << rep.session_shrink.pool_from << ","
+               << "\"to\":" << rep.session_shrink.pool_to << ","
+               << "\"pinned\":" << rep.session_shrink.pinned << ","
+               << "\"kept_newest\":" << rep.session_shrink.kept_newest << ","
+               << "\"dropped\":" << rep.session_shrink.dropped << ","
+               << "\"window_cells\":" << rep.session_shrink.window_cells << ","
+               << "\"ctx_from\":" << rep.session_shrink.ctx_from << ","
+               << "\"ctx_to\":" << rep.session_shrink.ctx_to << "}";
+        }
+        js << "}";
     }
     if (rep.copy_batch_active) {
         js << ",\"copy_batch\":{"
@@ -4439,6 +4507,11 @@ std::string build_mini_json(
 
 }  // namespace
 
+// LLAMA_ATTN_FOLD: the mask given to the attention node is a repeated copy (computed later in the graph): audit the input it is made from
+static struct ggml_tensor * attn_mask_root(struct ggml_tensor * m) {
+    while (m && (m->op == GGML_OP_REPEAT || m->op == GGML_OP_RESHAPE) && m->src[0]) m = m->src[0];
+    return m;
+}
 extern "C" bool mini_eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
     if (!t || !user_data) {
         return false;
@@ -4571,7 +4644,7 @@ extern "C" bool mini_eval_callback(struct ggml_tensor * t, bool ask, void * user
             // Stage 3 Fix #4: check `mask->data` pointer on EVERY attention layer; if a later split
             // uses a different mask buffer pointer, re-run full read-only mask verification!
             if (st->verify_mask_this_batch) {
-                struct ggml_tensor * mask = t->src[3];
+                struct ggml_tensor * mask = attn_mask_root(t->src[3]);
                 if (!mask || !mask->data || !mask->buffer) {
                     st->failed = true;
                     st->error_msg = "POOL_MASK_SHAPE_FAIL: null mask tensor/data/buffer";
@@ -4622,7 +4695,7 @@ extern "C" bool mini_eval_callback(struct ggml_tensor * t, bool ask, void * user
         }
 
         if (st->stage2_fetch_active) {
-            struct ggml_tensor * mask = t->src[3];
+            struct ggml_tensor * mask = attn_mask_root(t->src[3]);
             if (!mask || !mask->data || !mask->buffer ||
                 mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) ||
                 mask->ne[0] <= 0 || mask->ne[1] < static_cast<int64_t>(st->cur_n_tokens) ||
@@ -4746,7 +4819,7 @@ extern "C" bool mini_eval_callback(struct ggml_tensor * t, bool ask, void * user
         }
 
         if (st->verify_mask_this_batch && !st->mask_verified) {
-            struct ggml_tensor * mask = t->src[3];
+            struct ggml_tensor * mask = attn_mask_root(t->src[3]);
             if (!mask || mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) ||
                 mask->ne[0] <= 0 || mask->ne[1] < static_cast<int64_t>(st->cur_n_tokens) ||
                 mask->ne[2] != 1 || mask->ne[3] != 1) {
@@ -4980,9 +5053,10 @@ int main(int argc, char ** argv) {
                     args.fault != "pool-future-q" &&
                     args.fault != "shelf-ssd-corrupt" &&
                     args.fault != "ask-skip-slot" &&
-                    args.fault != "ask-skip-recurrent") {
+                    args.fault != "ask-skip-recurrent" &&
+                    args.fault != "mtp-skip-undo") {
                     throw std::runtime_error(
-                        "unknown --fault value (expected evict-wrong-page|fetch-hide-one|fetch-wrong-bytes|pool-wrong-page|pool-wrong-record|pool-future-q|shelf-ssd-corrupt|ask-skip-slot|ask-skip-recurrent): " +
+                        "unknown --fault value (expected evict-wrong-page|fetch-hide-one|fetch-wrong-bytes|pool-wrong-page|pool-wrong-record|pool-future-q|shelf-ssd-corrupt|ask-skip-slot|ask-skip-recurrent|mtp-skip-undo): " +
                         args.fault);
                 }
             } else if (a == "--fetch") {
@@ -5121,6 +5195,36 @@ int main(int argc, char ** argv) {
             } else if (a == "--ask-batch-nosearch") {
                 args.ask_batch_nosearch = parse_bool01_strict(need_val(), "--ask-batch-nosearch");
                 args.has_ask_batch_nosearch = true;
+            } else if (a == "--mtp-draft") {
+                if (args.has_mtp_draft) {
+                    throw std::runtime_error("duplicate argument: --mtp-draft");
+                }
+                args.mtp_draft = parse_i32_strict(need_val(), "--mtp-draft", false);
+                if (args.mtp_draft < 0 || args.mtp_draft > x15_mtp::kMaxDraft) {
+                    throw std::runtime_error("--mtp-draft must be an integer in [0, 8]");
+                }
+                args.has_mtp_draft = true;
+            } else if (a == "--mtp-accept-ratio") {
+                const std::string vs = need_val();
+                double v = 0.0;
+                if (!x13_gen::detail::parse_finite_double_strict(vs, v) || v < 0.0 || v > 1.0) {
+                    throw std::runtime_error("--mtp-accept-ratio must be in [0, 1]");
+                }
+                args.mtp_accept_ratio = v;
+            } else if (a == "--mtp-trace") {
+                args.mtp_trace = parse_bool01_strict(need_val(), "--mtp-trace");
+            } else if (a == "--mtp-chain") {
+            args.mtp_chain = parse_bool01_strict(need_val(), "--mtp-chain");
+        } else if (a == "--mtp-vocab-file") {
+            args.mtp_vocab_file = need_val();
+        } else if (a == "--mtp-lookup-min") {
+            const int32_t v = parse_i32_strict(need_val(), "--mtp-lookup-min", false);
+            if (v != 0 && (v < 2 || v > 12)) {
+                throw std::runtime_error("--mtp-lookup-min must be 0 or 2..12");
+            }
+            args.mtp_lookup_min = static_cast<uint32_t>(v);
+        } else if (a == "--mtp-probe") {
+                args.mtp_probe = parse_bool01_strict(need_val(), "--mtp-probe");
             } else if (a == "--ask-top-k") {
                 if (args.has_ask_top_k) {
                     throw std::runtime_error("duplicate argument: --ask-top-k");
@@ -5185,6 +5289,10 @@ int main(int argc, char ** argv) {
             } else if (a == "--session-reload-inplace") {
                 args.session_reload_inplace = parse_bool01_strict(need_val(), "--session-reload-inplace");
                 args.has_session_reload_inplace = true;
+            } else if (a == "--session-shrink-pool") {
+                args.session_shrink_pool = parse_bool01_strict(need_val(), "--session-shrink-pool");
+            } else if (a == "--session-other-dll") {
+                args.session_other_dll = parse_bool01_strict(need_val(), "--session-other-dll");
             } else if (a == "--session-min-free-gib") {
                 args.session_min_free_bytes = parse_gib_to_bytes_strict(
                     need_val(), "--session-min-free-gib", /*allow_zero=*/true, args.session_min_free_gib);
@@ -5210,6 +5318,9 @@ int main(int argc, char ** argv) {
         }
 
         // Strict pre-flight CLI validation BEFORE touching DLLs, GPU, or creating `--out`
+        if (args.session_shrink_pool && args.session_load_dir.empty()) {
+            throw std::runtime_error("--session-shrink-pool 1 requires --session-load");
+        }
         if (args.model_path.empty() || args.tokens_path.empty() || args.out_dir.empty() || !args.has_ctx) {
             throw std::runtime_error("required flags: --model, --tokens, --ctx, --out (plus --prefix/--probe-end or --pos-test)");
         }
@@ -5264,6 +5375,9 @@ int main(int argc, char ** argv) {
             if (args.has_ask_batch_nosearch) {
                 throw std::runtime_error("--ask-batch-nosearch requires --ask-file");
             }
+            if (args.has_mtp_draft) {
+                throw std::runtime_error("--mtp-draft requires --ask-file");
+            }
             if (args.has_ask_top_k) {
                 throw std::runtime_error("--ask-top-k requires --ask-file");
             }
@@ -5276,6 +5390,30 @@ int main(int argc, char ** argv) {
             if (is_ask_fault) {
                 throw std::runtime_error("--fault " + args.fault + " requires --fetch pool and --ask-file");
             }
+        }
+        if (args.mtp_draft > 0) {
+            if (args.fetch_mode != "pool" || !args.ask_batch_nosearch) {
+                throw std::runtime_error("--mtp-draft > 0 requires --fetch pool and --ask-batch-nosearch 1");
+            }
+            if (args.dump_residency || !args.session_save_dir.empty()) {
+                throw std::runtime_error("--mtp-draft > 0 cannot be combined with --dump-residency 1 or --session-save");
+            }
+            if (args.batch <= static_cast<uint32_t>(args.mtp_draft)) {  // one computation takes 1 + N words
+                throw std::runtime_error("--mtp-draft " + std::to_string(args.mtp_draft) + " requires --batch of at least " +
+                                         std::to_string(args.mtp_draft + 1));
+            }
+        } else if (args.fault == "mtp-skip-undo") {
+            throw std::runtime_error("--fault mtp-skip-undo requires --mtp-draft > 0");
+        }
+        if (args.mtp_draft == 0 && (args.mtp_accept_ratio > 0.0 || args.mtp_trace || args.mtp_probe || args.mtp_chain ||
+                                !args.mtp_vocab_file.empty() || args.mtp_lookup_min > 0u)) {
+            throw std::runtime_error("--mtp-accept-ratio, --mtp-trace and --mtp-probe require --mtp-draft > 0");
+        }
+        if (args.mtp_probe && args.mtp_accept_ratio > 0.0) {
+            throw std::runtime_error("--mtp-probe 1 cannot be combined with --mtp-accept-ratio");
+        }
+        if (args.session_other_dll && args.session_load_dir.empty()) {
+            throw std::runtime_error("--session-other-dll 1 requires --session-load");
         }
         if (args.fetch_mode == "none") {
             if (!args.ask_file.empty()) {
@@ -5521,6 +5659,11 @@ int main(int argc, char ** argv) {
             }
         }
 
+        // a session reopened with a smaller pool answers questions only (scoring compares load counters of the saved pool)
+        if (args.session_shrink_pool && effective_probe_end != args.prefix) {
+            throw std::runtime_error("--session-shrink-pool 1 cannot be combined with --probe-end or --probe-tokens");
+        }
+
         // Parse optional `--scaffold-file` before loading model
         std::vector<uint8_t> custom_scaffold_mask;
         std::vector<uint32_t> custom_scaffold_far_pages;
@@ -5575,6 +5718,10 @@ int main(int argc, char ** argv) {
                 if (!x15_mini::validate_ask_pos_gap_bound(
                         args.prefix, q.pos_gap, q.max_decode_tokens(), q.id, aerr)) {
                     throw std::runtime_error(aerr);
+                }
+                if (args.mtp_draft > 0 && q.is_generation() &&
+                    q.effective_search != x15_mini::PoolSearchMode::kNone) {
+                    throw std::runtime_error("--mtp-draft > 0: question '" + q.id + "' must use search=none");
                 }
                 if (q.max_decode_tokens() >= static_cast<size_t>(args.ctx_req)) {
                     throw std::runtime_error(
@@ -5687,6 +5834,14 @@ int main(int argc, char ** argv) {
         x15_session::SessionMeta loaded_session_meta;
         x15_session::SessionFileSizes loaded_session_file_sizes;
         double t_session_load0 = 0.0;
+        // with `--session-shrink-pool 1` the saved pool is larger on purpose, and the saved context may be larger too:
+        // the fewer cells fit into a smaller `--ctx` (checked by validate_pool_ctx_capacity). Every other field must still match
+        const auto session_pool_pages_to_match = [&]() -> uint32_t {
+            return args.session_shrink_pool ? loaded_session_meta.pool_pages : args.pool_pages;
+        };
+        const auto session_ctx_to_match = [&](uint32_t mine, uint32_t saved) -> uint32_t {
+            return args.session_shrink_pool && mine < saved ? saved : mine;
+        };
 
         if (is_session_save || is_session_load) {
             std::string fperr;
@@ -5720,6 +5875,11 @@ int main(int argc, char ** argv) {
                     "SESSION_KMEAN_MISSING: attention search requested but saved session has no kmean.f32 "
                     "(save with --search attn or --search text+attn to include kmean.f32)");
             }
+            if (args.session_shrink_pool && args.pool_pages >= loaded_session_meta.pool_pages) {
+                throw std::runtime_error(
+                    "SESSION_SHRINK_FAIL: --pool-pages " + std::to_string(args.pool_pages) +
+                    " must be smaller than the saved pool (" + std::to_string(loaded_session_meta.pool_pages) + ")");
+            }
             // Fast pre-DLL/pre-model metadata check (model head/tail, ctx, batch, F, W, prefix, scaffold, layers)
             x15_session::SessionMeta pre_meta;
             pre_meta.model_file_size = session_model_file_size;
@@ -5727,9 +5887,9 @@ int main(int argc, char ** argv) {
             pre_meta.model_tail_16mib_sha256 = session_model_tail_sha;
             pre_meta.dll_manifest_sha256 = loaded_session_meta.dll_manifest_sha256;
             pre_meta.dll_hashes = loaded_session_meta.dll_hashes;
-            pre_meta.ctx_req = args.ctx_req;
+            pre_meta.ctx_req = session_ctx_to_match(args.ctx_req, loaded_session_meta.ctx_req);
             pre_meta.batch = args.batch;
-            pre_meta.pool_pages = args.pool_pages;
+            pre_meta.pool_pages = session_pool_pages_to_match();
             pre_meta.window_pages = args.window_pages;
             pre_meta.prefix = args.prefix;
             pre_meta.scaffold_file_sha256 = report.scaffold_file_sha256;
@@ -5775,11 +5935,11 @@ int main(int argc, char ** argv) {
             dll_meta.model_file_size = session_model_file_size;
             dll_meta.model_head_16mib_sha256 = session_model_head_sha;
             dll_meta.model_tail_16mib_sha256 = session_model_tail_sha;
-            dll_meta.dll_manifest_sha256 = report.dll_info.manifest_sha256;
-            dll_meta.dll_hashes = report.dll_info.dll_sha256s;
-            dll_meta.ctx_req = args.ctx_req;
+            dll_meta.dll_manifest_sha256 = args.session_other_dll ? loaded_session_meta.dll_manifest_sha256 : report.dll_info.manifest_sha256;
+            dll_meta.dll_hashes = args.session_other_dll ? loaded_session_meta.dll_hashes : report.dll_info.dll_sha256s;
+            dll_meta.ctx_req = session_ctx_to_match(args.ctx_req, loaded_session_meta.ctx_req);
             dll_meta.batch = args.batch;
-            dll_meta.pool_pages = args.pool_pages;
+            dll_meta.pool_pages = session_pool_pages_to_match();
             dll_meta.window_pages = args.window_pages;
             dll_meta.prefix = args.prefix;
             dll_meta.scaffold_file_sha256 = report.scaffold_file_sha256;
@@ -5804,7 +5964,7 @@ int main(int argc, char ** argv) {
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = args.ngl;
         mp.devices = devices;
-        mp.load_mtp = false;
+        mp.load_mtp = (args.mtp_draft > 0);
 
         LlamaModelGuard model_guard(llama_model_load_from_file(args.model_path.c_str(), mp));
         if (!model_guard.ptr) {
@@ -5885,7 +6045,7 @@ int main(int argc, char ** argv) {
         cp.n_batch = effective_ctx_batch;
         cp.n_ubatch = effective_ctx_batch;
         cp.n_seq_max = (!is_pool_mode && args.fetch_slots > 0u) ? 2u : 1u;
-        cp.n_rs_seq = 0u;
+        cp.n_rs_seq = static_cast<uint32_t>(args.mtp_draft);  // recurrent snapshots to undo wrong drafts
         cp.type_k = GGML_TYPE_Q4_0;
         cp.type_v = GGML_TYPE_Q4_0;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -5908,6 +6068,36 @@ int main(int argc, char ** argv) {
             throw std::runtime_error("llama_get_memory returned null");
         }
 
+        // the NextN head is created before the document is read, so that missing memory shows up at once
+        x15_mtp::Head mtp_head;
+        std::vector<uint8_t> mtp_strict_tok;  // words with a number (never taken loosely)
+        if (args.mtp_draft > 0) {
+            size_t mtp_max_rows = args.ask_stdin ? static_cast<size_t>(args.ask_max_cells) : 1u;  // stdin: no question is known yet
+            for (const auto & q : ask_questions) {
+                if (q.is_generation()) {
+                    mtp_max_rows = (std::max)(mtp_max_rows, q.max_decode_tokens() + 1u);
+                }
+            }
+            std::string merr;
+            std::vector<int32_t> mtp_vocab;
+            if (!args.mtp_vocab_file.empty()) {
+                const std::vector<llama_token> v = read_tokens(args.mtp_vocab_file);
+                mtp_vocab.assign(v.begin(), v.end());
+                if (mtp_vocab.empty()) {
+                    throw std::runtime_error("--mtp-vocab-file is empty");
+                }
+            }
+            if (!mtp_head.init(
+                    model, ctx, mtp_max_rows, effective_ctx_batch, args.mtp_draft,
+                    args.has_threads ? static_cast<int32_t>(args.threads) : 0, mtp_vocab, args.mtp_chain, merr)) {
+                throw std::runtime_error(merr);
+            }
+            std::cout << "mtp_head_options chain=" << (args.mtp_chain ? 1 : 0) << " vocab=" << mtp_vocab.size()
+                      << " lookup_min=" << args.mtp_lookup_min << "\n";
+            std::cout << "mtp_head_ready draft=" << args.mtp_draft << " head_ctx=" << mtp_head.n_ctx()
+                      << " snapshots=" << llama_n_rs_seq(ctx) << "\n";
+        }
+
         const uint32_t actual_n_ctx = llama_n_ctx(ctx);
         const uint32_t actual_n_ubatch = llama_n_ubatch(ctx);
         report.ctx_actual = actual_n_ctx;
@@ -5918,12 +6108,12 @@ int main(int argc, char ** argv) {
             post_meta.model_file_size = session_model_file_size;
             post_meta.model_head_16mib_sha256 = session_model_head_sha;
             post_meta.model_tail_16mib_sha256 = session_model_tail_sha;
-            post_meta.dll_manifest_sha256 = report.dll_info.manifest_sha256;
-            post_meta.dll_hashes = report.dll_info.dll_sha256s;
-            post_meta.ctx_req = args.ctx_req;
-            post_meta.ctx_actual = actual_n_ctx;
+            post_meta.dll_manifest_sha256 = args.session_other_dll ? loaded_session_meta.dll_manifest_sha256 : report.dll_info.manifest_sha256;
+            post_meta.dll_hashes = args.session_other_dll ? loaded_session_meta.dll_hashes : report.dll_info.dll_sha256s;
+            post_meta.ctx_req = session_ctx_to_match(args.ctx_req, loaded_session_meta.ctx_req);
+            post_meta.ctx_actual = session_ctx_to_match(actual_n_ctx, loaded_session_meta.ctx_actual);
             post_meta.batch = args.batch;
-            post_meta.pool_pages = args.pool_pages;
+            post_meta.pool_pages = session_pool_pages_to_match();
             post_meta.window_pages = args.window_pages;
             post_meta.prefix = args.prefix;
             post_meta.scaffold_file_sha256 = report.scaffold_file_sha256;
@@ -6714,6 +6904,19 @@ int main(int argc, char ** argv) {
                     !x15_session::detail::read_binary_file_strict(
                         (load_dir_p / "state.bin").string(), loaded_state_buf, err)) {
                     throw std::runtime_error("SESSION_LOAD_READ_FAIL: " + err);
+                }
+                if (args.session_shrink_pool) {
+                    std::vector<uint8_t> small_cells, small_state;
+                    if (!x15_session::shrink_session_pool(
+                            loaded_cells_buf, loaded_state_buf, args.pool_pages, kPageTokensStd,
+                            static_cast<int32_t>(GGML_TYPE_Q4_0), static_cast<int32_t>(GGML_TYPE_Q4_0),
+                            k_row_bytes, v_row_bytes, small_cells, small_state, report.session_shrink, err)) {
+                        throw std::runtime_error(err);
+                    }
+                    loaded_cells_buf.swap(small_cells);
+                    loaded_state_buf.swap(small_state);
+                    report.session_shrink.ctx_from = loaded_session_meta.ctx_req;
+                    report.session_shrink.ctx_to = args.ctx_req;
                 }
                 report.session_load_seconds = (std::max)(0.0, qpc_now_seconds() - t_session_load0);
 
@@ -8179,6 +8382,11 @@ int main(int argc, char ** argv) {
                 ask_rep.baseline_prefill_logits_sha256 = ask_baseline.prefill_logits_sha256;
                 ask_rep.total_questions = ask_questions.size();
                 ask_rep.questions.reserve(ask_questions.size());
+                ask_rep.mtp_draft = args.mtp_draft;
+                if (args.mtp_draft > 0) {
+                    // The document was read without this output; the next computation plans its graph again
+                    llama_set_embeddings_nextn(ctx, true, /*masked=*/false);
+                }
 
                 x15_mini::PoolStepScratch q_scratch;
                 const struct llama_vocab * vocab_ptr = llama_model_get_vocab(model);
@@ -8274,6 +8482,7 @@ int main(int argc, char ** argv) {
                 stdin_lim.base_pinned = &ask_baseline.is_pinned;
                 stdin_lim.text_m = static_cast<uint32_t>(args.text_m);
                 stdin_lim.attn_m = static_cast<uint32_t>(args.attn_m);
+                stdin_lim.mtp_draft = args.mtp_draft;
                 std::unordered_set<std::string> stdin_seen;
                 uint64_t stdin_line_no = 0ull;
                 // Says "@@READY", then reads stdin until one good question arrives. `false` = end of input or "quit".
@@ -8558,6 +8767,13 @@ int main(int argc, char ** argv) {
                     std::vector<float> cur_logits;
                     x15_mini::PoolSingleStepResult last_prompt_res;
                     std::vector<uint16_t> q_res_row_buf;
+                    const bool q_use_mtp = (args.mtp_draft > 0) && q.is_generation();
+                    if (q_use_mtp) {
+                        qr.has_mtp = true;
+                        if (!mtp_head.begin_question(err)) {
+                            throw std::runtime_error("Stage 4 question '" + q.id + "' " + err);
+                        }
+                    }
 
                     if (use_batch_nosearch && !q.is_generation()) {
                         // batched scoring mode (`search=none`)
@@ -8867,6 +9083,15 @@ int main(int argc, char ** argv) {
                                 double slice_compute_s = (std::max)(0.0, dec_wall - ma_delta);
                                 qr.audit_seconds += ma_delta;
                                 check_mask_next_batch = false;
+                                if (q_use_mtp) {
+                                    const double t_mh0 = qpc_now_seconds();
+                                    if (!mtp_head.observe_prompt(btok.data(), n, err)) {
+                                        throw std::runtime_error("Stage 4 question '" + q.id + "' " + err);
+                                    }
+                                    const double mh_s = (std::max)(0.0, qpc_now_seconds() - t_mh0);
+                                    qr.mtp_head_seconds += mh_s;
+                                    slice_compute_s += mh_s;
+                                }
 
                                 if (sl.is_last) {
                                     const double t_lg0 = qpc_now_seconds();
@@ -8989,7 +9214,50 @@ int main(int argc, char ** argv) {
                             gcfg.top_k = args.ask_top_k;
                             gcfg.min_p = args.ask_min_p;
                             gcfg.presence_penalty = args.ask_presence_penalty;
-                            gcfg.seed = q.seed;
+                                            gcfg.seed = q.seed;
+                            gcfg.accept_ratio = q_use_mtp ? args.mtp_accept_ratio : 0.0;
+                            if (gcfg.accept_ratio > 0.0) {
+                                if (mtp_strict_tok.empty()) {
+                                    mtp_strict_tok.assign(static_cast<size_t>(vocab), 0u);
+                                    for (int32_t t = 0; t < static_cast<int32_t>(vocab); t++) {
+                                        char buf[256];
+                                        const int32_t nb = llama_token_to_piece(vocab_ptr, t, buf, static_cast<int32_t>(sizeof(buf)), 0, true);
+                                        mtp_strict_tok[static_cast<size_t>(t)] =
+                                            (nb < 0 || x15_mtp::has_number(std::string(buf, static_cast<size_t>(nb))) || llama_vocab_is_eog(vocab_ptr, t)) ? 1u : 0u;
+                                    }
+                                }
+                                gcfg.strict_tok = &mtp_strict_tok;
+                            }
+                            x15_mtp::TextLookup mtp_text;
+                            std::vector<int32_t> mtp_hist;
+                            if (q_use_mtp && args.mtp_lookup_min > 0u) {
+                                std::vector<std::vector<int32_t>> src;
+                                int64_t prev_page = -2;
+                                for (const uint32_t pg : q.preload_pages) {
+                                    if (static_cast<int64_t>(pg) != prev_page + 1) {
+                                        src.emplace_back();
+                                    }
+                                    prev_page = static_cast<int64_t>(pg);
+                                    const size_t b0 = static_cast<size_t>(pg) * kPageTokensStd;
+                                    if (b0 + kPageTokensStd <= tok.size()) {
+                                        src.back().insert(src.back().end(), tok.begin() + static_cast<std::ptrdiff_t>(b0),
+                                                          tok.begin() + static_cast<std::ptrdiff_t>(b0 + kPageTokensStd));
+                                    }
+                                }
+                                mtp_text.begin(std::move(src));
+                                mtp_hist.assign(q.prompt_tokens.begin(), q.prompt_tokens.end());
+                            }
+                            uint64_t mtp_text_rounds = 0u, mtp_text_drafted = 0u, mtp_text_accepted = 0u;
+                            size_t mtp_text_open = 0u;
+                            std::ofstream mtp_trace;
+                            double mtp_clock[6] = {};
+                            if (q_use_mtp && args.mtp_trace) {
+                                std::filesystem::create_directories(args.out_dir + "\\ask");
+                                mtp_trace.open(args.out_dir + "\\ask\\" + q.id + ".mtp.tsv", std::ios::binary);
+                                if (!mtp_trace) {
+                                    throw std::runtime_error("cannot create the draft trace of question '" + q.id + "'");
+                                }
+                            }
 
                             x13_gen::SingleStepStats prompt_last_stats;
                             prompt_last_stats.text_loaded = last_prompt_res.text_loads_count;
@@ -9007,6 +9275,228 @@ int main(int argc, char ** argv) {
                             size_t gen_decoded_rows = 0u;
 
                             x15_mini::Utf8Stream q_text_stream;
+                            // `--mtp-draft N`: one computation holds [fed token, drafted words...]. Rows of
+                            // drafts wait in `mtp_rows`; those the loop does not feed are undone before the next one.
+                            x15_mtp::RowStore mtp_rows;
+                            double mtp_far_pages = last_prompt_res.resident_far_pages_mean;
+                            auto mtp_close_round = [&](std::string & merr) -> bool {
+                                if (!mtp_rows.is_open()) {
+                                    return true;
+                                }
+                                const size_t n_drop = mtp_rows.waiting();
+                                if (n_drop > 0u) {
+                                    const llama_pos p0 =
+                                        static_cast<llama_pos>(args.prefix + q.pos_gap + q_loads_u16.size());
+                                    uint32_t removed = 0u;
+                                    if (args.fault != "mtp-skip-undo" && !llama_memory_seq_rm(mem, 0, p0, -1)) {
+                                        merr = "MTP_UNDO_FAIL: llama_memory_seq_rm refused p0=" + std::to_string(p0);
+                                        return false;
+                                    }
+                                    if (!tracker.apply_seq_rm_tail_after_recurrent_restore(0, p0, removed, merr)) {
+                                        return false;
+                                    }
+                                    const llama_pos pmax = llama_memory_seq_pos_max(mem, 0);
+                                    if (static_cast<size_t>(removed) != n_drop || pmax != p0 - 1) {
+                                        merr = "MTP_UNDO_FAIL: removed=" + std::to_string(removed) + " of " +
+                                               std::to_string(n_drop) + ", last position " + std::to_string(pmax) +
+                                               " != " + std::to_string(p0 - 1);
+                                        return false;
+                                    }
+                                }
+                                qr.mtp_accepted += static_cast<uint64_t>(mtp_rows.accepted());
+                                if (mtp_text_open > 0u) {
+                                    mtp_text_accepted += static_cast<uint64_t>(mtp_rows.accepted());
+                                    mtp_text_open = 0u;
+                                }
+                                const bool ok_acc = mtp_head.accept(mtp_rows.accepted(), merr);
+                                mtp_rows.close();
+                                return ok_acc;
+                            };
+                            auto mtp_step = [&](
+                                size_t step, llama_token fed, std::vector<float> & next_logits,
+                                x13_gen::SingleStepStats & next_stats, std::string & derr
+                            ) -> bool {
+                                float ms_row[5] = {};
+                                double audit_s = 0.0;
+                                if (args.mtp_lookup_min > 0u) {
+                                    mtp_hist.push_back(static_cast<int32_t>(fed));
+                                }
+                                if (args.mtp_probe || !mtp_rows.take(static_cast<int32_t>(fed), next_logits)) {
+                                    const double t_r0 = qpc_now_seconds();
+                                    const size_t row0 = M + step;
+                                    if (x15_mini::check_ask_timeout(
+                                            t_r0, t_q0, args.ask_limit_s, args.has_time_limit, t_prog0, args.time_limit_s,
+                                            "question '" + q.id + "' row=" + std::to_string(row0), q_timeout_reason)) {
+                                        q_timed_out = true;
+                                        derr = q_timeout_reason;
+                                        return false;
+                                    }
+                                    if (row0 != q_loads_u16.size()) {
+                                        derr = "MTP_FAIL: row " + std::to_string(row0) + " but " +
+                                               std::to_string(q_loads_u16.size()) + " rows are confirmed";
+                                        return false;
+                                    }
+                                    if (!mtp_close_round(derr)) {
+                                        return false;
+                                    }
+                                    const uint64_t pos0_logical = args.prefix + static_cast<uint64_t>(row0);
+                                    const uint64_t pos0_model = pos0_logical + q.pos_gap;
+                                    std::vector<int32_t> drafts;
+                                    const double t_h0 = qpc_now_seconds();
+                                    const size_t n_plan = x15_mtp::plan_draft_len(args.mtp_draft, q.max_new - 2u - step, pos0_logical);
+                                    if (args.mtp_lookup_min > 0u && n_plan > 0u && mtp_text.find(mtp_hist, args.mtp_lookup_min, n_plan, drafts) > 0u) {
+                                        mtp_text_open = drafts.size();
+                                        mtp_text_rounds++;
+                                        mtp_text_drafted += static_cast<uint64_t>(drafts.size());
+                                    } else if (!mtp_head.draft(fed, n_plan, drafts, derr)) {
+                                        return false;
+                                    }
+                                    qr.mtp_head_seconds += (std::max)(0.0, qpc_now_seconds() - t_h0);
+                                    const size_t n = 1u + drafts.size();
+                                    const double t_k1 = qpc_now_seconds();
+
+                                    double copy_s = 0.0;
+                                    if (pos_squeeze.enabled) {
+                                        const int64_t pq =
+                                            x15_mini::PosSqueeze::quantize_pos(static_cast<int64_t>(pos0_logical));
+                                        if (pq != pos_squeeze.cur_pq || pos_squeeze.active != q.pos_squeeze) {
+                                            const double t_rf0 = qpc_now_seconds();
+                                            if (!pos_squeeze.refresh_gpu(
+                                                    pq, q.pos_squeeze,
+                                                    cb_state.tensors, pool_shelf, pool_rt.residency, pool_rt.is_graduated,
+                                                    [&]() { llama_synchronize(ctx); },
+                                                    [&](size_t fidx) { pool_rt.mark_slot_dirty(fidx); },
+                                                    []() -> double { return qpc_now_seconds(); },
+                                                    derr, copy_writer_guard.writer.get())) {
+                                                derr = "pos_squeeze refresh failed: " + derr;
+                                                return false;
+                                            }
+                                            copy_s = (std::max)(0.0, qpc_now_seconds() - t_rf0);
+                                        }
+                                    }
+                                    {
+                                        const double t_au0 = qpc_now_seconds();
+                                        for (size_t r = 0u; r < n; r++) {
+                                            if (!pool_rt.register_live_initial_page_if_needed(
+                                                    static_cast<int32_t>(pos0_logical + r), kPageTokensStd, derr)) {
+                                                return false;
+                                            }
+                                        }
+                                        if (!pool_rt.verify_step_causality(
+                                                static_cast<int64_t>(pos0_logical), args.window_pages, kPageTokensStd,
+                                                nullptr, 0u, derr)) {
+                                            return false;
+                                        }
+                                        if (!q_is_light) {
+                                            bool do_spot_check = false;
+                                            bool drain_dirty = false;
+                                            x15_mini::compute_step_kv_spot_audit(
+                                                args.audit_mode, static_cast<uint64_t>(row0), qr.mtp_rounds, false,
+                                                pool_rt.fault_state.injected, do_spot_check, drain_dirty);
+                                            if (do_spot_check) {
+                                                llama_synchronize(ctx);
+                                                if (!pool_rt.run_kv_spot_check_round(
+                                                        cb_state.tensors, pool_shelf, static_cast<uint64_t>(row0),
+                                                        32u, drain_dirty, derr)) {
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                        audit_s += (std::max)(0.0, qpc_now_seconds() - t_au0);
+                                    }
+
+                                    std::vector<llama_token> btok(1u, fed);
+                                    btok.insert(btok.end(), drafts.begin(), drafts.end());
+                                    std::vector<int32_t> bpos(n);
+                                    for (size_t r = 0u; r < n; r++) {
+                                        bpos[r] = static_cast<int32_t>(pos0_model + r);
+                                    }
+                                    const std::vector<int8_t> blog(n, 1);
+                                    const double ma_before = cb_state.s3_mask_audit_seconds;
+                                    const double t_k2 = qpc_now_seconds();
+                                    if (!decode_stage3_pool_batch(
+                                            ctx, btok, bpos, blog,
+                                            x15_mini::compute_mask_full_pool_slots(
+                                                pool_rt.active_pool_slots, static_cast<int32_t>(pos0_logical), kPageTokensStd),
+                                            x15_mini::should_audit_ask_batch_mask(
+                                                args.audit_mode, qi, ask_questions.size(),
+                                                static_cast<size_t>(qr.mtp_rounds), false, check_mask_next_batch),
+                                            /*q_cap=*/nullptr, tracker, cb_state, derr,
+                                            static_cast<int32_t>(pos0_logical + n - 1u))) {
+                                        derr = "decode failed at row=" + std::to_string(row0) + ": " + derr;
+                                        return false;
+                                    }
+                                    check_mask_next_batch = false;
+                                    audit_s += (std::max)(0.0, cb_state.s3_mask_audit_seconds - ma_before);
+
+                                    const double t_k3 = qpc_now_seconds();
+                                    llama_synchronize(ctx);
+                                    const double t_k4 = qpc_now_seconds();
+                                    mtp_rows.open(drafts);
+                                    for (size_t r = 0u; r < n; r++) {
+                                        const float * lp = llama_get_logits_ith(ctx, static_cast<int32_t>(r));
+                                        if (!lp) {
+                                            derr = "Stage 4 logits unavailable at row=" + std::to_string(row0 + r);
+                                            return false;
+                                        }
+                                        (r == 0u ? next_logits : mtp_rows.row(r - 1u)).assign(lp, lp + vocab);
+                                    }
+                                    const double t_k5 = qpc_now_seconds();
+                                    if (mtp_trace.is_open()) {
+                                        // step, fed word, then for each draft: draft / main model's best word / p(draft) / p(best)
+                                        mtp_trace << step << "\t" << fed;
+                                        for (size_t r = 0u; r < n; r++) {
+                                            const std::vector<float> & row = r == 0u ? next_logits : mtp_rows.row(r - 1u);
+                                            double mx = 0.0, z = 0.0, s = 0.0;
+                                            int32_t best = -1;
+                                            int bad = -1;
+                                            if (!x13_gen::scan_logits(row.data(), vocab, mx, best, z, s, bad)) {
+                                                derr = "MTP_TRACE_FAIL: non-finite logit";
+                                                return false;
+                                            }
+                                            const int32_t d = r < drafts.size() ? drafts[r] : -1;
+                                            const double pd = d < 0 ? 0.0 : std::exp(static_cast<double>(row[static_cast<size_t>(d)]) - mx) / z;
+                                            mtp_trace << "\t" << d << "/" << best << "/" << pd << "/" << 1.0 / z;
+                                        }
+                                        mtp_trace << "\n";
+                                    }
+                                    const double t_h1 = qpc_now_seconds();
+                                    if (!mtp_head.after_verify(btok.data(), n, derr)) {
+                                        return false;
+                                    }
+                                    qr.mtp_head_seconds += (std::max)(0.0, qpc_now_seconds() - t_h1);
+                                    if (mtp_trace.is_open()) {
+                                        const double t_k6 = qpc_now_seconds();
+                                        const double dt[6] = {t_k1 - t_h0, t_k2 - t_k1, t_k3 - t_k2, t_k4 - t_k3, t_k5 - t_k4, t_k6 - t_h1};
+                                        for (int z = 0; z < 6; z++) {
+                                            mtp_clock[z] += dt[z];
+                                        }
+                                    }
+                                    qr.mtp_rounds++;
+                                    qr.mtp_drafted += static_cast<uint64_t>(drafts.size());
+                                    {
+                                        const double t_rfm0 = qpc_now_seconds();
+                                        mtp_far_pages = x15_mini::compute_resident_far_pages_mean(pool_rt);
+                                        audit_s += (std::max)(0.0, qpc_now_seconds() - t_rfm0);
+                                    }
+                                    const double round_s = (std::max)(0.0, (qpc_now_seconds() - t_r0) - audit_s);
+                                    qr.copy_seconds += copy_s;
+                                    qr.compute_seconds += (std::max)(0.0, round_s - copy_s);
+                                    qr.audit_seconds += audit_s;
+                                    ms_row[0] = static_cast<float>(round_s * 1000.0);
+                                    ms_row[2] = static_cast<float>(copy_s * 1000.0);
+                                    ms_row[3] = static_cast<float>((std::max)(0.0, round_s - copy_s) * 1000.0);
+                                }
+                                // The row of `fed` is now confirmed (a row computed ahead costs nothing here)
+                                q_loads_u16.push_back(static_cast<uint16_t>(0));
+                                q_ms_f32.insert(q_ms_f32.end(), ms_row, ms_row + 5);
+                                s3_step_wait_ms.push_back(0.0);
+                                gen_step_audit_s.push_back(audit_s);
+                                next_stats.visible_far_pages = mtp_far_pages;
+                                next_stats.draft_tok = (args.mtp_probe || mtp_text_open > 0u) ? -1 : mtp_rows.next_draft();  // copied words: exact match only
+                                return true;
+                            };
+
                             const bool gen_ok = x13_gen::run_generation_loop(
                                 gcfg, ask_stops_cfg, M, vocab, std::move(cur_logits),
                                 prompt_last_stats, /*online_rows_checked=*/0u, /*text_runner=*/nullptr,
@@ -9051,6 +9541,12 @@ int main(int argc, char ** argv) {
                                     std::vector<float> & next_logits, x13_gen::SingleStepStats & next_stats,
                                     std::string & derr) -> bool {
                                     const double t_cb0 = qpc_now_seconds();
+                                    if (q_use_mtp) {
+                                        const bool ok_m = mtp_step(
+                                            step, static_cast<llama_token>(fed_tok), next_logits, next_stats, derr);
+                                        decode_cb_wall_acc += (qpc_now_seconds() - t_cb0);
+                                        return ok_m;
+                                    }
                                     const size_t row_idx = M + step;
                                     const bool is_last_known = (step + 2u == q.max_new);
                                     x15_mini::PoolSingleStepResult sres;
@@ -9086,9 +9582,20 @@ int main(int argc, char ** argv) {
                                 write_final_mini_json_if_created();
                                 return kExitTimeout;
                             }
+                            if (mtp_trace.is_open()) {
+                                mtp_trace << "# ms per computation: draft, prepare, submit, wait, copy, after";
+                                for (int z = 0; z < 6; z++) {
+                                    mtp_trace << "\t" << 1000.0 * mtp_clock[z] / (std::max)(1.0, static_cast<double>(qr.mtp_rounds));
+                                }
+                                mtp_trace << "\n";
+                                mtp_trace.close();
+                            }
                             if (!gen_ok) {
                                 throw std::runtime_error(
                                     "Stage 4 question '" + q.id + "' generation failed: " + err);
+                            }
+                            if (q_use_mtp && !mtp_close_round(err)) {
+                                throw std::runtime_error("Stage 4 question '" + q.id + "' " + err);
                             }
 
                             const double gen_only_audit_s = (std::max)(0.0, qr.audit_seconds - prompt_audit_s);
@@ -9125,6 +9632,10 @@ int main(int argc, char ** argv) {
                             qr.has_gen_output = true;
                             qr.n_generated = gout.token_ids.size();
                             qr.gen_tokens = std::move(gout.token_ids);
+                            qr.mtp_text_rounds = mtp_text_rounds;
+                            qr.mtp_text_drafted = mtp_text_drafted;
+                            qr.mtp_text_accepted = mtp_text_accepted;
+                            qr.mtp_loose = gout.loose_accepted;
                             qr.gen_text = std::move(gout.text_utf8);
                             qr.stop_reason = std::move(gout.stop_reason);
                             qr.has_stop_string = gout.has_stop_string;
@@ -9274,7 +9785,7 @@ int main(int argc, char ** argv) {
                     if (args.ask_stdin) {
                         std::ostringstream one_js;
                         if (!x15_mini::append_ask_question_json(
-                                one_js, ask_rep.questions.back(), ask_rep.emit_pos_squeeze, err)) {
+                                one_js, ask_rep.questions.back(), ask_rep.emit_pos_squeeze, ask_rep.mtp_draft, err)) {
                             throw std::runtime_error(err);
                         }
                         std::cout << "@@ANS " << one_js.str() << "\n" << std::flush;

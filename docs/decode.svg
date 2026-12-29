@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-label="Decode throughput and far-context QA accuracy of the settings of ask" font-family="system-ui, &#x27;Segoe UI&#x27;, Roboto, Helvetica, Arial, sans-serif">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="32.0" y="48.0" font-size="24" fill="#191919" text-anchor="start" font-weight="600">Decode at 1,048,576 tokens</text>
+<text x="32.0" y="80.0" font-size="17" fill="#666666" text-anchor="start" font-weight="400">tok/s after the first token; llama.cpp as released, or patched</text>
+<polyline points="92.0,440.0 560.0,440.0" fill="none" stroke="#c2c2c2" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="78.0" y="446.0" font-size="17" fill="#666666" text-anchor="end" font-weight="400">0</text>
+<polyline points="92.0,367.5 560.0,367.5" fill="none" stroke="#e7e7e7" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="78.0" y="373.5" font-size="17" fill="#666666" text-anchor="end" font-weight="400">30</text>
+<polyline points="92.0,295.0 560.0,295.0" fill="none" stroke="#e7e7e7" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="78.0" y="301.0" font-size="17" fill="#666666" text-anchor="end" font-weight="400">60</text>
+<polyline points="92.0,222.5 560.0,222.5" fill="none" stroke="#e7e7e7" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="78.0" y="228.5" font-size="17" fill="#666666" text-anchor="end" font-weight="400">90</text>
+<polyline points="92.0,150.0 560.0,150.0" fill="none" stroke="#e7e7e7" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="78.0" y="156.0" font-size="17" fill="#666666" text-anchor="end" font-weight="400">120</text>
+<path d="M132.5 440.0V347.0Q132.5 343.0 136.5 343.0H164.5Q168.5 343.0 168.5 347.0V440.0Z" fill="#257de0"/>
+<text x="150.5" y="331.0" font-size="19" fill="#191919" text-anchor="middle" font-weight="600">40</text>
+<text x="150.5" y="470.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">settings</text>
+<text x="150.5" y="494.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">of v0.1</text>
+<path d="M249.5 440.0V287.4Q249.5 283.4 253.5 283.4H281.5Q285.5 283.4 285.5 287.4V440.0Z" fill="#257de0"/>
+<text x="267.5" y="271.4" font-size="19" fill="#191919" text-anchor="middle" font-weight="600">65</text>
+<text x="267.5" y="470.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">v0.2,</text>
+<text x="267.5" y="494.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">release</text>
+<path d="M366.5 440.0V241.0Q366.5 237.0 370.5 237.0H398.5Q402.5 237.0 402.5 241.0V440.0Z" fill="#257de0"/>
+<text x="384.5" y="225.0" font-size="19" fill="#191919" text-anchor="middle" font-weight="600">84</text>
+<text x="384.5" y="470.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">strict,</text>
+<text x="384.5" y="494.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">patched</text>
+<path d="M483.5 440.0V199.9Q483.5 195.9 487.5 195.9H515.5Q519.5 195.9 519.5 199.9V440.0Z" fill="#257de0"/>
+<text x="501.5" y="183.9" font-size="19" fill="#191919" text-anchor="middle" font-weight="600">101</text>
+<text x="501.5" y="470.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">v0.2,</text>
+<text x="501.5" y="494.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">patched</text>
+<text x="640.0" y="48.0" font-size="24" fill="#191919" text-anchor="start" font-weight="600">Far questions right</text>
+<text x="640.0" y="80.0" font-size="17" fill="#666666" text-anchor="start" font-weight="400">198 questions; v0.2 and plain RAG also read the text of 8 windows</text>
+<polyline points="700.0,440.0 1168.0,440.0" fill="none" stroke="#c2c2c2" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="686.0" y="446.0" font-size="17" fill="#666666" text-anchor="end" font-weight="400">0%</text>
+<polyline points="700.0,367.5 1168.0,367.5" fill="none" stroke="#e7e7e7" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="686.0" y="373.5" font-size="17" fill="#666666" text-anchor="end" font-weight="400">25%</text>
+<polyline points="700.0,295.0 1168.0,295.0" fill="none" stroke="#e7e7e7" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="686.0" y="301.0" font-size="17" fill="#666666" text-anchor="end" font-weight="400">50%</text>
+<polyline points="700.0,222.5 1168.0,222.5" fill="none" stroke="#e7e7e7" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="686.0" y="228.5" font-size="17" fill="#666666" text-anchor="end" font-weight="400">75%</text>
+<polyline points="700.0,150.0 1168.0,150.0" fill="none" stroke="#e7e7e7" stroke-width="1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="686.0" y="156.0" font-size="17" fill="#666666" text-anchor="end" font-weight="400">100%</text>
+<path d="M728.8 440.0V209.7Q728.8 205.7 732.8 205.7H760.8Q764.8 205.7 764.8 209.7V440.0Z" fill="#257de0"/>
+<text x="746.8" y="193.7" font-size="19" fill="#191919" text-anchor="middle" font-weight="600">81%</text>
+<text x="746.8" y="470.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">settings</text>
+<text x="746.8" y="494.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">of v0.1</text>
+<path d="M822.4 440.0V180.4Q822.4 176.4 826.4 176.4H854.4Q858.4 176.4 858.4 180.4V440.0Z" fill="#257de0"/>
+<text x="840.4" y="164.4" font-size="19" fill="#191919" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="6" paint-order="stroke">91%</text>
+<text x="840.4" y="470.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">v0.2,</text>
+<text x="840.4" y="494.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">release</text>
+<path d="M916.0 440.0V208.2Q916.0 204.2 920.0 204.2H948.0Q952.0 204.2 952.0 208.2V440.0Z" fill="#257de0"/>
+<text x="934.0" y="192.2" font-size="19" fill="#191919" text-anchor="middle" font-weight="600">81%</text>
+<text x="934.0" y="470.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">strict,</text>
+<text x="934.0" y="494.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">patched</text>
+<path d="M1009.6 440.0V180.4Q1009.6 176.4 1013.6 176.4H1041.6Q1045.6 176.4 1045.6 180.4V440.0Z" fill="#257de0"/>
+<text x="1027.6" y="164.4" font-size="19" fill="#191919" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="6" paint-order="stroke">91%</text>
+<text x="1027.6" y="470.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">v0.2,</text>
+<text x="1027.6" y="494.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">patched</text>
+<path d="M1103.2 440.0V178.9Q1103.2 174.9 1107.2 174.9H1135.2Q1139.2 174.9 1139.2 178.9V440.0Z" fill="#f47230"/>
+<text x="1121.2" y="162.9" font-size="19" fill="#191919" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="6" paint-order="stroke">91%</text>
+<text x="1121.2" y="470.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">plain RAG,</text>
+<text x="1121.2" y="494.0" font-size="17" fill="#666666" text-anchor="middle" font-weight="400">8 windows</text>
+</svg>

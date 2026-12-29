@@ -4,15 +4,21 @@
 """
 import copy
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RAG, REREAD, ADDED = 'runs/1048576-rag.json', 'runs/1048576-reread.json', 'runs/1048576-reread-chat.json'
 HALF, WHOLE = 'runs/524288-answers.json', 'runs/1048576-answers.json'
+SHORT, LONG, FAST = 'runs/1048576-speed-short.json', 'runs/1048576-speed-long.json', 'runs/1048576-speed-256-draft-2.json'     # speed tests
+RELAXED, STRICT, DEFAULT = '208-draft-4-relaxed', '208-draft-4', '208-draft-4-relaxed-text-8'
+PLACES, FACTS, CODE = 'runs/1048576-several-places.json', 'runs/1048576-explanations.json', 'runs/1048576-code.json'
+RELEASE, PREFILL, READING = 'runs/1048576-release.json', 'runs/prefill-builds.json', 'runs/1048576-long-text-reading.json'
 
 
 def first(j: dict, **want) -> dict:
@@ -33,6 +39,22 @@ def change(new: dict, **want):
 
 def forget(key: str, **want):
     return lambda j: first(j, **want).pop(key)
+
+
+def inside(key: str, new: dict, **want):
+    return lambda j: first(j, **want)[key].update(new)
+
+
+def report(setting: str) -> str:
+    return 'runs/1048576-speed-%s.json' % setting
+
+
+def place(new: dict, **want):
+    return lambda j: next(q for q in j['questions'] if all(q.get(k) == v for k, v in want.items())).update(new)
+
+
+def main_part(new: dict):
+    return lambda j: first(j, form='rag_64', question=next(q['id'] for q in j['questions'] if q['part'] == 'main')).update(new)
 
 
 def question(new: dict):
@@ -108,38 +130,167 @@ CASES = [
     ('another peak of the whole card', 'runs/126976-read.json', lambda j: j['measured_by_launcher'].update(adapter_dedicated_vram_peak_gib=11.0)),
     ('no SHA-256 for the pages', ('runs/1048576-read.json', 'runs/1048576-open.json'), lambda j: j['engine_report'].update(shelf_sha256=None)),
     ('the baseline had fewer pages in VRAM', 'runs/126976-full-kv.json', lambda j: j['engine_report']['args'].update(pool_pages=512)),
+    ('an answer of the speed test is missing', SHORT, drop(setting='256-draft-2')),
+    ('an answer of the speed test is listed twice', SHORT, double(setting='512')),
+    ('an answer of the speed test belongs to an unknown setting', SHORT, change({'setting': '128'}, setting='256')),
+    ('a wrong answer of the speed test is recorded as right', SHORT, change({'right': True}, setting='256-draft-2', right=False)),
+    ('a right and a wrong answer of the speed test are recorded the other way round', SHORT, lambda j: [r.update(right=not r['right']) for r in [first(j, setting='256', right=x) for x in (True, False)]]),
+    ('the text of a right answer of the speed test was changed', SHORT, change({'text': 'XYZ'}, setting='256', right=True, n_generated=6)),
+    ('a wrong answer differs from the earlier run with the same settings', SHORT, lambda j: first(j, setting='512-again', right=False).update(text=first(j, setting='512-again', right=False)['text'] + ' ')),
+    ('it is not known whether the pages of the speed test were loaded', SHORT, forget('answer_pages_fetched', setting='512-again')),
+    ('the first token came after the last one', SHORT, change({'first_word_seconds': 90.0}, setting='256')),
+    ('the counts of the drafted tokens do not add up', SHORT, inside('mtp', {'accepted': 0}, setting='256-draft-2', n_generated=6)),
+    ('more tokens were drafted than the setting allows', SHORT, inside('mtp', {'drafted': 90}, setting='512-draft-2')),
+    ('the counts of the drafted tokens are missing', SHORT, forget('mtp', setting='512-draft-2')),
+    ('a run without drafting has counts of drafted tokens', SHORT, change({'mtp': {'rounds': 1, 'drafted': 0, 'accepted': 0}}, setting='256', n_generated=2)),
+    ('another time of the short answers', SHORT, inside('seconds', {'total': 90.0}, setting=RELAXED)),
+    ('the answers of the speed test come from a run without an engine report', SHORT, lambda j: j['source'][3].update(sha256='0' * 64)),
+    ('a long text is missing', LONG, drop(setting='256-draft-2')),
+    ('a long text is listed twice', LONG, double(setting='512')),
+    ('a long text is missing in all runs', LONG, lambda j: j.update(answers=[r for r in j['answers'] if r['question'] != j['answers'][0]['question']])),
+    ('a long text is about an unknown question', LONG, lambda j: (lambda old: [r.update(question='Z99_99') for r in j['answers'] if r['question'] == old])(j['answers'][0]['question'])),
+    ('a long text is shorter', LONG, change({'n_generated': 299}, setting='512')),
+    ('another time of a long text', LONG, inside('seconds', {'total': 9.0}, setting='256-draft-2')),
+    ('it is not known whether a long text repeats itself', LONG, forget('repeating', setting='256')),
+    ('a repetition was hidden', LONG, change({'repeating': False}, setting='512', repeating=True)),
+    ('a long text got a repetition', LONG, change({'repeating': True}, setting='256-draft-2')),
+    ('the second run with the same settings wrote another text', LONG, change({'text_sha256': '0' * 64}, setting='512-again')),
+    ('the long texts come from a run without an engine report', LONG, lambda j: j['source'][0].update(sha256='0' * 64)),
+    ('other page slots than described', FAST, lambda j: j['engine_report']['args'].update(pool_pages=512)),
+    ('another number of drafted tokens than described', FAST, lambda j: j['engine_report']['args'].update(mtp_draft=3)),
+    ('the page slots were not reduced', FAST, lambda j: j['engine_report']['session'].pop('shrink_pool')),
+    ('another size of the KV cache in the speed test', FAST, lambda j: j['engine_report'].update(kv_bytes=2 ** 30)),
+    ('another session was opened in the speed test', FAST, lambda j: j['engine_report'].update(shelf_sha256='0' * 64)),
+    ('another recurrent state was opened in the speed test', FAST, lambda j: j['engine_report'].update(recurrent_sha256='0' * 64)),
+    ('another peak of VRAM in the speed test', FAST, lambda j: j['measured_by_launcher'].update(local_vram_peak_gib=9.0)),
+    ('a peak of VRAM above the cutoff', FAST, lambda j: j['measured_by_launcher'].update(local_vram_peak_gib=9.6)),
+    ('another share is enough to keep a drafted token', report(RELAXED), lambda j: j['engine_report']['args'].update(mtp_accept_ratio=0.1)),
+    ('a strict run kept other tokens too', report(STRICT), lambda j: j['engine_report']['args'].update(mtp_accept_ratio=0.2)),
+    ('nothing was drafted from the text', report(DEFAULT), lambda j: j['engine_report']['args'].update(mtp_lookup_min=0)),
+    ('the drafts came from another list of tokens', report(DEFAULT), lambda j: j['engine_report']['args'].update(mtp_vocab_sha256='0' * 64)),
+    ('the settings of the patch are missing', report(DEFAULT), lambda j: j.pop('environment')),
+    ('another session was opened in the third speed test', report(DEFAULT), lambda j: j['engine_report'].update(shelf_sha256='0' * 64)),
+    ('another peak of VRAM in the third speed test', report(DEFAULT), lambda j: j['measured_by_launcher'].update(local_vram_peak_gib=8.0)),
+    ('an answer of the third speed test is missing', SHORT, drop(setting=DEFAULT)),
+    ('a wrong answer of the third speed test is recorded as right', SHORT, change({'right': True}, setting=DEFAULT, right=False)),
+    ('it is not known whether the evidence was in the text', SHORT, forget('evidence_in_prompt', setting=DEFAULT)),
+    ('an answer without text says that the evidence was in the text', SHORT, change({'evidence_in_prompt': True}, setting=RELAXED)),
+    ('the two relaxed runs wrote different answers', SHORT, lambda j: first(j, setting=RELAXED + '-again', right=False).update(text=first(j, setting=RELAXED + '-again', right=False)['text'] + ' ')),
+    ('a strict answer has tokens that were not the first choice', SHORT, inside('mtp', {'loose': 1}, setting=STRICT)),
+    ('a second pass is missing', LONG, drop(setting=DEFAULT, time=2)),
+    ('a second pass wrote another text', LONG, change({'text_sha256': '0' * 64}, setting=DEFAULT, time=2)),
+    ('a strict long text has tokens that were not the first choice', LONG, inside('mtp', {'loose': 1}, setting=STRICT)),
+    ('more tokens were not the first choice than drafts were kept', LONG, inside('mtp', {'loose': 299}, setting=DEFAULT)),
+    ('another number of tokens was not the first choice', LONG, inside('mtp', {'loose': 0}, setting=DEFAULT)),
+    ('a topic was used for tuning after all', LONG, lambda j: j['topics_used_for_tuning'].append(first(j, setting=DEFAULT)['question'])),
+    ('a topic is no longer named as used for tuning', LONG, lambda j: j['topics_used_for_tuning'].pop()),
+    ('another time of the third speed test', LONG, inside('seconds', {'total': 9.0}, setting=DEFAULT)),
+    ('a text of the third speed test got a repetition', LONG, change({'repeating': True}, setting=DEFAULT)),
+    ('a question about several places is missing', PLACES, lambda j: j['questions'].pop()),
+    ('a question about several places changed its part', PLACES, place({'part': 'main'}, part='choosing')),
+    ('a question about several places has one place', PLACES, lambda j: j['questions'][0].update(pages=j['questions'][0]['pages'][:1])),
+    ('an unknown kind of question', PLACES, place({'kind': 'other'}, kind='list')),
+    ('a part of an expected answer is missing', PLACES, lambda j: next(q for q in j['questions'] if len(q['expected']) > 1 and first(j, question=q['id'], form='evidence_text')['right'])['expected'].pop()),
+    ('another number of questions can be guessed', PLACES, place({'answerable_with_a_place_missing': False}, part='main', answerable_with_a_place_missing=True)),
+    ('an answer about several places is missing', PLACES, drop(form='rag_64')),
+    ('an answer about several places is listed twice', PLACES, double(form='kv_64')),
+    ('a wrong answer about several places is recorded as right', PLACES, change({'right': True}, form='kv_64_and_text_8', right=False)),
+    ('the text of a right answer about several places was changed', PLACES, change({'text': 'XYZ'}, form='rag_64', right=True)),
+    ('it is not known whether the evidence was there', PLACES, forget('evidence_there', form='rag_64')),
+    ('another length of a prompt about several places', PLACES, main_part({'n_prompt': 90000})),
+    ('another time of an answer about several places', PLACES, main_part({'first_token_seconds': 900.0})),
+    ('an explanation is missing', FACTS, drop(form='rag_64_in_sections')),
+    ('an explanation has another number of facts', FACTS, lambda j: first(j, form='kv_64_and_text_8')['facts_written'].pop()),
+    ('a fact is recorded the other way round', FACTS, lambda j: (lambda f: f.__setitem__(0, not f[0]))(first(j, form='kv_64_and_text_8_in_sections')['facts_written'])),
+    ('a repetition in an explanation was hidden', FACTS, change({'repeating': False}, form='kv_64_and_text_8', repeating=True)),
+    ('an explanation has no SHA-256', FACTS, forget('text_sha256', form='kv_8')),
+    ('the first token of an explanation came after the last one', FACTS, change({'first_token_seconds': 900.0}, form='rag_64')),
+    ('a task of the code test is missing', CODE, drop(setting='llama-server')),
+    ('a failed task is recorded as solved', CODE, change({'passed_base': True, 'passed_plus': True}, setting=RELAXED, passed_plus=False)),
+    ('a task passes the added tests, but not the original ones', CODE, change({'passed_base': False}, setting=STRICT, passed_plus=True)),
+    ('another time of the code test', CODE, change({'seconds_after_first_token': 900.0}, setting=STRICT)),
+    ('pages were fetched in the code test', CODE, lambda j: j['settings'][RELAXED].update(pages_fetched=5)),
+    ('another session was opened in the code test', CODE, lambda j: j['settings'][STRICT].update(recurrent_sha256='0' * 64)),
+    ('an answer of the published build is missing', RELEASE, lambda j: j['answers'].pop()),
+    ('an answer of the published build is listed twice', RELEASE, lambda j: j['answers'].append(copy.deepcopy(j['answers'][0]))),
+    ('a wrong answer of the published build counted as right', RELEASE, lambda j: next(a for a in j['answers'] if not a['right']).update(right=True)),
+    ('a text of the published build is missing', RELEASE, lambda j: j['texts'].pop()),
+    ('several texts of the published build were longer', RELEASE, lambda j: [a['seconds'].update(total=a['seconds']['total'] * 2) for a in j['texts'][:8]]),
+    ('several texts of the published build differ', RELEASE, lambda j: [a.update(text_sha256='0' * 63 + str(i)) for i, a in enumerate(j['texts'][:3])]),
+    ('an answer of the published build differs', RELEASE, lambda j: next(a for a in j['answers'] if a['same_prompt'] and not a['right']).update(text='x')),
+    ('a prompt of the published build was called the same', RELEASE, lambda j: next(a for a in j['answers'] if not a['same_prompt']).update(same_prompt=True)),
+    ('the memory of the published build was changed', RELEASE, lambda j: j['builds']['patched'].update(vram_peak_gib=j['builds']['patched']['vram_peak_gib'] - 1)),
+    ('both builds of the check used the same libraries', RELEASE, lambda j: j['builds']['patched'].update(dll_manifest_sha256=j['builds']['unmodified']['dll_manifest_sha256'])),
+    ('a text of the published build with the old settings is missing', RELEASE, lambda j: j['texts_v01'].pop()),
+    ('several texts with the old settings took longer', RELEASE, lambda j: [a['seconds'].update(total=a['seconds']['total'] * 2) for a in j['texts_v01'][:8]]),
+    ('a text with the old settings differs', RELEASE, lambda j: j['texts_v01'][0].update(text_sha256='0' * 64)),
+    ('tokens were drafted with the old settings', RELEASE, lambda j: j['texts_v01'][0].update(mtp={'rounds': 1, 'drafted': 1, 'accepted': 1})),
+    ('a text of the first run of the published build is missing', RELEASE, lambda j: j['texts_first'].pop()),
+    ('a text of the first run of the published build differs', RELEASE, lambda j: j['texts_first'][0].update(text_sha256='0' * 64)),
+    ('several texts of the first run took longer', RELEASE, lambda j: [a['seconds'].update(total=a['seconds']['total'] * 2) for a in j['texts_first'][:8]]),
+    ('choosing the tokens took longer in the published build', RELEASE, lambda j: [a['seconds'].update(sample=a['seconds']['sample'] * 3) for a in j['texts']]),
+    ('another time of the prefill with the release package', PREFILL, lambda j: j['builds']['release'].update(read_seconds=j['builds']['release']['read_seconds'] * 2)),
+    ('the two builds prefilled different texts', PREFILL, lambda j: j['builds']['release'].update(tokens_sha256='0' * 64)),
+    ('the two builds saved different pages', PREFILL, lambda j: j['builds']['release'].update(pages_sha256='0' * 64)),
+    ('a run with the settings of v0.1 used other libraries', 'runs/524288-open.json', lambda j: j['engine_report'].update(dll_manifest_sha256='0' * 64)),
+    ('a run of the speed tests used other libraries', 'runs/1048576-speed-208-draft-4.json', lambda j: j['engine_report'].update(dll_manifest_sha256='0' * 64)),
+    ('the prefill with the release package used other libraries', PREFILL, lambda j: j['builds']['release'].update(dll_manifest_sha256='0' * 64)),
+    ('the prefill with the patched build is missing', PREFILL, lambda j: j['builds'].pop('patched')),
+    ('another speed of the prefill with the patched build', PREFILL, lambda j: j['builds']['patched'].update(tokens_per_second=j['builds']['patched']['tokens_per_second'] + 5)),
+    ('a reading of a long text is missing', READING, lambda j: j['answers'].pop()),
+    ('only one judge read a long text', READING, lambda j: j['answers'][0]['broken'][RELAXED].pop()),
+    ('a judge called another long text broken', READING, lambda j: next(a for a in j['answers'] if a['broken'].get('512-later') == [False, False])['broken'].update({'512-later': [True, True]})),
     ('a number in README.md was changed', None, ('159/198', '169/198')),
     ('a number in the notes of README.md was changed', None, ('peaked at 11.6 GiB', 'peaked at 11.0 GiB')),
     ('a number of the comparison with RAG was changed', None, ('got 181 of 198', 'got 151 of 198')),
     ('a number of the second experiment was changed', None, ('gave 180 of 198', 'gave 190 of 198')),
-    ('the same number in the limitations was changed', None, ('saved session, it got 180', 'saved session, it got 190')),
+    ('the same number in the limitations was changed', None, ('saved session, TAT-KV got 180', 'saved session, TAT-KV got 190')),
+    ('the throughput in the headline was changed', None, (' tok/s** on texts of up to 300 tokens', '9 tok/s** on texts of up to 300 tokens')),
+    ('the throughput in the table of the speed test was changed', None, (' tok/s** | ', '9 tok/s** | ')),
+    ('a cutoff of the speed test was changed', None, (' times the throughput of v0.1', '9 times the throughput of v0.1')),
+    ('a number of the answers that changed was changed', None, (' far questions right that v0.1 got wrong', '1 far questions right that v0.1 got wrong')),
+    ('a number of the questions about several places was changed', None, ('TAT-KV got 42 and plain RAG 51', 'TAT-KV got 52 and plain RAG 51')),
+    ('a number in the table about several places was changed', None, ('42/120', '52/120')),
+    ('a number of the explanations was changed', None, ('165/210', '195/210')),
+    ('a number of the code test was changed', None, ('138 (84%)', '148 (90%)')),
+    ('the note about the two builds was changed', None, (' tok/s with the release package, and the saved KV pages', '9 tok/s with the release package, and the saved KV pages')),
+    ('the note about broken texts was changed', None, ('both marked 14 of the 24 texts', 'both marked 4 of the 24 texts')),
+    ('the comparison with v0.1 was changed', None, ('(18 instead of 22)', '(22 instead of 22)')),
+    ('the interval of the code test was changed', None, ('points with relaxed (95% CI -', 'points with relaxed (95% CI +')),
+    ('the note about an open session was changed', None, ('of 120 correctly (first token after ', 'of 120 correctly (first token after 1')),
+    ('the size of the KV pages in a session was changed', None, (' GiB of it is offloaded KV pages', '5 GiB of it is offloaded KV pages')),
     ('a marker in README.md is missing', None, ('<!-- details:end -->', '')),
 ]
 
 
+def found(folder: str, number: int, file, damage) -> bool:
+    """Checks one damaged copy. Without damage, the records must be accepted."""
+    place = Path(folder) / str(number)
+    shutil.copytree(ROOT / 'receipts', place / 'receipts', ignore=shutil.ignore_patterns('__pycache__'))
+    shutil.copyfile(ROOT / 'README.md', place / 'README.md')
+    for one in (file,) if isinstance(file, str) else file or ():
+        target = place / 'receipts' / one
+        j = json.loads(target.read_text('utf-8'))
+        damage(j)
+        target.write_text(json.dumps(j, ensure_ascii=False), 'utf-8')
+    if damage and not file:
+        target = place / 'README.md'
+        text = target.read_text('utf-8')
+        assert damage[0] in text, damage[0]
+        target.write_text(text.replace(*damage, 1), 'utf-8')
+    done = subprocess.run([sys.executable, '-B', str(place / 'receipts/verify.py')], capture_output=True, text=True, encoding='utf-8')
+    shutil.rmtree(place)
+    return done.returncode == 1 and 'PROBLEM:' in done.stdout if damage else done.returncode == 0
+
+
 def main() -> int:
-    missed = 0
-    with tempfile.TemporaryDirectory() as folder:
-        for name, file, damage in [('nothing was changed', None, None)] + CASES:
-            place = Path(folder) / 'copy'
-            shutil.copytree(ROOT / 'receipts', place / 'receipts', ignore=shutil.ignore_patterns('__pycache__'))
-            shutil.copyfile(ROOT / 'README.md', place / 'README.md')
-            for one in (file,) if isinstance(file, str) else file or ():
-                target = place / 'receipts' / one
-                j = json.loads(target.read_text('utf-8'))
-                damage(j)
-                target.write_text(json.dumps(j, ensure_ascii=False), 'utf-8')
-            if damage and not file:
-                target = place / 'README.md'
-                text = target.read_text('utf-8')
-                assert damage[0] in text
-                target.write_text(text.replace(*damage, 1), 'utf-8')
-            done = subprocess.run([sys.executable, '-B', str(place / 'receipts/verify.py')], capture_output=True, text=True, encoding='utf-8')
-            good = done.returncode == 1 and 'PROBLEM:' in done.stdout if damage else done.returncode == 0
-            missed += not good
-            print('%-9s %s' % ('ok' if good else 'NOT FOUND', name))
-            shutil.rmtree(place)
-    print('%d of %d damages were found' % (len(CASES) - missed, len(CASES)) if not missed else 'FAILED: %d' % missed)
+    cases = [('nothing was changed', None, None)] + CASES
+    with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        results = list(pool.map(lambda x: found(folder, x[0], *x[1][1:]), enumerate(cases)))
+    for good, (name, _, _) in zip(results, cases):
+        print('%-9s %s' % ('ok' if good else 'NOT FOUND', name))
+    missed = results.count(False)
+    print('%d of %d damages were found' % (len(CASES), len(CASES)) if not missed else 'FAILED: %d' % missed)
     return 1 if missed else 0
 
 

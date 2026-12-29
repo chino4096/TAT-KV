@@ -29,6 +29,12 @@
 
 #include "text_page_index.hpp"
 
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+#include <immintrin.h>
+#include <intrin.h>
+#define X13_GEN_VECTOR 1  // vector versions of scan_logits (they need the vector exp() of Visual C++)
+#endif
+
 namespace x13_gen {
 
 constexpr size_t kDefaultSinkPages = 2u;
@@ -59,6 +65,8 @@ struct GenArmConfig {
     double min_p = 0.0;             // [0.0, 1.0), 0 = disabled
     double presence_penalty = 0.0;  // [0.0, 2.0], 0 = disabled
     uint64_t seed = 0;
+    double accept_ratio = 0.0;      // greedy only; keep the drafted word when p(draft) >= ratio * p(best). 0 = off
+    const std::vector<uint8_t> * strict_tok = nullptr;  // 1 = this word is only taken when it is the best one
     TextSearchConfig text_search;
 
     // Optional `--gen-force-dir` per-arm token sequence
@@ -97,6 +105,7 @@ struct GenArmOutput {
     std::string stop_string;
 
     std::vector<int32_t> token_ids;
+    uint64_t loose_accepted = 0;  // words taken by `accept_ratio` although another word was better
     std::string text_utf8;
     std::vector<double> logprob;
     std::vector<int32_t> argmax_id;
@@ -972,6 +981,176 @@ inline bool sample_top_p_from_probs(
     return true;
 }
 
+// largest logit (smallest id on a tie), z = sum exp(l - max), s = sum exp(l - max) * (l - max).
+// This runs once per written token, over the whole vocabulary. The vector versions give the same id and maximum; z and s may
+// differ from the plain loop by rounding only. The CPU decides at run time which version is used.
+inline bool scan_logits_plain(const float * logits, int vocab, double & mx, int32_t & best_id, double & z, double & s, int & bad_id) {
+    mx = -std::numeric_limits<double>::infinity();
+    best_id = -1;
+    bad_id = -1;
+    z = 0.0;
+    s = 0.0;
+    for (int k = 0; k < vocab; ++k) {
+        if (!std::isfinite(logits[k])) {
+            bad_id = k;
+            return false;
+        }
+        const double ld = static_cast<double>(logits[k]);
+        if (ld > mx) {
+            mx = ld;
+            best_id = static_cast<int32_t>(k);
+        }
+    }
+    for (int k = 0; k < vocab; ++k) {
+        const double d = static_cast<double>(logits[k]) - mx;
+        const double e = std::exp(d);
+        z += e;
+        s += e * d;
+    }
+    return true;
+}
+
+#ifdef X13_GEN_VECTOR
+inline bool scan_logits_avx512(const float * logits, int vocab, double & mx, int32_t & best_id, double & z, double & s, int & bad_id) {
+    int k = 0;
+    __m512 vm = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+    __mmask16 bad = 0;
+    for (; k + 16 <= vocab; k += 16) {
+        const __m512 v = _mm512_loadu_ps(logits + k);
+        bad = static_cast<__mmask16>(bad | _mm512_fpclass_ps_mask(v, 0x99));  // NaN, +inf, -inf
+        vm = _mm512_max_ps(vm, v);
+    }
+    if (bad != 0) {
+        return scan_logits_plain(logits, vocab, mx, best_id, z, s, bad_id);  // names the bad logit
+    }
+    float m = _mm512_reduce_max_ps(vm);
+    for (; k < vocab; ++k) {
+        if (!std::isfinite(logits[k])) {
+            return scan_logits_plain(logits, vocab, mx, best_id, z, s, bad_id);
+        }
+        m = (std::max)(m, logits[k]);
+    }
+    best_id = -1;
+    bad_id = -1;
+    const __m512 vb = _mm512_set1_ps(m);
+    for (k = 0; k + 16 <= vocab && best_id < 0; k += 16) {
+        const unsigned eq = static_cast<unsigned>(_mm512_cmp_ps_mask(_mm512_loadu_ps(logits + k), vb, _CMP_EQ_OQ));
+        if (eq != 0u) {
+            best_id = k + static_cast<int32_t>(_tzcnt_u32(eq));
+        }
+    }
+    for (; k < vocab && best_id < 0; ++k) {
+        if (logits[k] == m) {
+            best_id = k;
+        }
+    }
+    mx = static_cast<double>(m);
+    const __m512d vmx = _mm512_set1_pd(mx);
+    __m512d vz = _mm512_setzero_pd(), vs = _mm512_setzero_pd();
+    for (k = 0; k + 8 <= vocab; k += 8) {
+        const __m512d d = _mm512_sub_pd(_mm512_cvtps_pd(_mm256_loadu_ps(logits + k)), vmx);
+        const __m512d e = _mm512_exp_pd(d);
+        vz = _mm512_add_pd(vz, e);
+        vs = _mm512_fmadd_pd(e, d, vs);
+    }
+    z = _mm512_reduce_add_pd(vz);
+    s = _mm512_reduce_add_pd(vs);
+    for (; k < vocab; ++k) {
+        const double d = static_cast<double>(logits[k]) - mx;
+        const double e = std::exp(d);
+        z += e;
+        s += e * d;
+    }
+    return true;
+}
+
+inline bool scan_logits_avx2(const float * logits, int vocab, double & mx, int32_t & best_id, double & z, double & s, int & bad_id) {
+    int k = 0;
+    const __m256 zero = _mm256_setzero_ps();
+    __m256 vm = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+    __m256 bad = zero;
+    for (; k + 8 <= vocab; k += 8) {
+        const __m256 v = _mm256_loadu_ps(logits + k);
+        bad = _mm256_or_ps(bad, _mm256_cmp_ps(_mm256_sub_ps(v, v), zero, _CMP_NEQ_UQ));  // v - v is 0 only for finite numbers
+        vm = _mm256_max_ps(vm, v);
+    }
+    if (_mm256_movemask_ps(bad) != 0) {
+        return scan_logits_plain(logits, vocab, mx, best_id, z, s, bad_id);  // names the bad logit
+    }
+    alignas(32) float top[8];
+    _mm256_store_ps(top, vm);
+    float m = *std::max_element(top, top + 8);
+    for (; k < vocab; ++k) {
+        if (!std::isfinite(logits[k])) {
+            return scan_logits_plain(logits, vocab, mx, best_id, z, s, bad_id);
+        }
+        m = (std::max)(m, logits[k]);
+    }
+    best_id = -1;
+    bad_id = -1;
+    const __m256 vb = _mm256_set1_ps(m);
+    for (k = 0; k + 8 <= vocab && best_id < 0; k += 8) {
+        const unsigned eq = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(logits + k), vb, _CMP_EQ_OQ)));
+        if (eq != 0u) {
+            best_id = k + static_cast<int32_t>(_tzcnt_u32(eq));
+        }
+    }
+    for (; k < vocab && best_id < 0; ++k) {
+        if (logits[k] == m) {
+            best_id = k;
+        }
+    }
+    mx = static_cast<double>(m);
+    const __m256d vmx = _mm256_set1_pd(mx);
+    __m256d vz = _mm256_setzero_pd(), vs = _mm256_setzero_pd();
+    for (k = 0; k + 4 <= vocab; k += 4) {
+        const __m256d d = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(logits + k)), vmx);
+        const __m256d e = _mm256_exp_pd(d);
+        vz = _mm256_add_pd(vz, e);
+        vs = _mm256_fmadd_pd(e, d, vs);
+    }
+    alignas(32) double az[4], as[4];
+    _mm256_store_pd(az, vz);
+    _mm256_store_pd(as, vs);
+    z = az[0] + az[1] + az[2] + az[3];
+    s = as[0] + as[1] + as[2] + as[3];
+    for (; k < vocab; ++k) {
+        const double d = static_cast<double>(logits[k]) - mx;
+        const double e = std::exp(d);
+        z += e;
+        s += e * d;
+    }
+    return true;
+}
+
+// 2 = AVX-512 F + DQ, 1 = AVX2 + FMA, 0 = neither; the operating system must save the registers
+inline int scan_level() {
+    static const int level = [] {
+        int r[4];
+        __cpuid(r, 0);
+        const int top = r[0];
+        __cpuid(r, 1);
+        if (top < 7 || !(r[2] & (1 << 27)) || !(r[2] & (1 << 12)) || (_xgetbv(0) & 0x6) != 0x6) return 0;
+        const bool wide = (_xgetbv(0) & 0xE6) == 0xE6;
+        __cpuidex(r, 7, 0);
+        if (wide && (r[1] & (1 << 16)) && (r[1] & (1 << 17))) return 2;
+        return (r[1] & (1 << 5)) ? 1 : 0;
+    }();
+    return level;
+}
+#endif
+
+inline bool scan_logits(const float * logits, int vocab, double & mx, int32_t & best_id, double & z, double & s, int & bad_id) {
+#ifdef X13_GEN_VECTOR
+    if (vocab >= 16) {
+        const int level = scan_level();
+        if (level == 2) return scan_logits_avx512(logits, vocab, mx, best_id, z, s, bad_id);
+        if (level == 1) return scan_logits_avx2(logits, vocab, mx, best_id, z, s, bad_id);
+    }
+#endif
+    return scan_logits_plain(logits, vocab, mx, best_id, z, s, bad_id);
+}
+
 inline bool sample_from_logits(
     const float * logits,
     int vocab,
@@ -998,33 +1177,18 @@ inline bool sample_from_logits(
     }
 
     // 1. Pre-temperature validation + exact argmax (smallest token id on tie) + entropy
-    double mx = -std::numeric_limits<double>::infinity();
+    double mx = 0.0, z = 0.0, s = 0.0;
     int32_t best_id = -1;
-    for (int k = 0; k < vocab; ++k) {
-        const float lf = logits[k];
-        if (!std::isfinite(lf)) {
-            err = "sample_from_logits: non-finite logit at vocab index " + std::to_string(k);
-            return false;
-        }
-        const double ld = static_cast<double>(lf);
-        if (ld > mx) {
-            mx = ld;
-            best_id = static_cast<int32_t>(k);
-        }
+    int bad_id = -1;
+    if (!scan_logits(logits, vocab, mx, best_id, z, s, bad_id)) {
+        err = "sample_from_logits: non-finite logit at vocab index " + std::to_string(bad_id);
+        return false;
     }
     if (best_id < 0 || best_id >= vocab || !std::isfinite(mx)) {
         err = "sample_from_logits: failed computing argmax";
         return false;
     }
 
-    double z = 0.0;
-    double s = 0.0;
-    for (int k = 0; k < vocab; ++k) {
-        const double d = static_cast<double>(logits[k]) - mx;
-        const double e = std::exp(d);
-        z += e;
-        s += e * d;
-    }
     if (!std::isfinite(z) || z <= 0.0 || !std::isfinite(s)) {
         err = "sample_from_logits: non-finite pre-temperature softmax denominator";
         return false;
@@ -1170,33 +1334,18 @@ inline bool sample_from_logits_ex(
     const size_t n = static_cast<size_t>(vocab);
 
     // Pre-penalty, pre-temperature validation + exact argmax (tie -> smallest id) + entropy
-    double mx = -std::numeric_limits<double>::infinity();
+    double mx = 0.0, z = 0.0, s = 0.0;
     int32_t best_id = -1;
-    for (int k = 0; k < vocab; ++k) {
-        const float lf = logits[k];
-        if (!std::isfinite(lf)) {
-            err = "sample_from_logits_ex: non-finite logit at vocab index " + std::to_string(k);
-            return false;
-        }
-        const double ld = static_cast<double>(lf);
-        if (ld > mx) {
-            mx = ld;
-            best_id = static_cast<int32_t>(k);
-        }
+    int bad_id = -1;
+    if (!scan_logits(logits, vocab, mx, best_id, z, s, bad_id)) {
+        err = "sample_from_logits_ex: non-finite logit at vocab index " + std::to_string(bad_id);
+        return false;
     }
     if (best_id < 0 || best_id >= vocab || !std::isfinite(mx)) {
         err = "sample_from_logits_ex: failed computing argmax";
         return false;
     }
 
-    double z = 0.0;
-    double s = 0.0;
-    for (int k = 0; k < vocab; ++k) {
-        const double d = static_cast<double>(logits[k]) - mx;
-        const double e = std::exp(d);
-        z += e;
-        s += e * d;
-    }
     if (!std::isfinite(z) || z <= 0.0 || !std::isfinite(s)) {
         err = "sample_from_logits_ex: non-finite pre-temperature softmax denominator";
         return false;
@@ -1971,6 +2120,7 @@ struct SingleStepStats {
     uint64_t text_loaded = 0u;
     uint64_t attn_loaded = 0u;
     double visible_far_pages = 0.0;
+    int32_t draft_tok = -1;  // the word already computed ahead for the next place (-1 = none)
 };
 
 template <typename IsEogFn, typename TokenToPieceFn, typename DecodeOneFn, typename NowSecFn>
@@ -2072,6 +2222,17 @@ inline bool run_generation_loop(
 
         int32_t tok_to_use = sr.chosen_id;
         double tok_lp = sr.chosen_logprob;
+        if (cfg.accept_ratio > 0.0 && cfg.temperature == 0.0 && cfg.presence_penalty == 0.0 && !cfg.has_force &&
+            step_stats.draft_tok >= 0 && step_stats.draft_tok < vocab && step_stats.draft_tok != tok_to_use &&
+            (cfg.strict_tok == nullptr || (!(*cfg.strict_tok)[static_cast<size_t>(step_stats.draft_tok)] && !(*cfg.strict_tok)[static_cast<size_t>(tok_to_use)])) &&
+            std::exp(static_cast<double>(cur_logits[static_cast<size_t>(step_stats.draft_tok)]) - sr.max_logit) >= cfg.accept_ratio) {
+            tok_to_use = step_stats.draft_tok;
+            out.loose_accepted++;
+            if (!eval_pretemp_logprob(cur_logits.data(), vocab, tok_to_use, sr.max_logit, sr.log_z, tok_lp, err)) {
+                err = "generation step=" + std::to_string(t) + " accepted draft logprob failed: " + err;
+                return false;
+            }
+        }
         if (cfg.has_force) {
             tok_to_use = cfg.force_tokens[t];
             if (!eval_pretemp_logprob(
@@ -2202,6 +2363,47 @@ inline bool run_gen_self_tests(std::string & err) {
             err = "gen selftest (1a) pre-temp logprob/entropy mismatch";
             return false;
         }
+
+#ifdef X13_GEN_VECTOR
+        // (1a2) The vector versions of the scan: the same answer, id, maximum and bad logit as the plain loop, sums equal up to rounding
+        {
+            using ScanFn = bool (*)(const float *, int, double &, int32_t &, double &, double &, int &);
+            const ScanFn versions[3] = {scan_logits_plain, scan_logits_avx2, scan_logits_avx512};
+            const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+            std::mt19937_64 r2(7u);
+            for (int n = 1; n <= 1200; n += (n < 80 ? 1 : 97)) {
+                for (int kind = 0; kind < 7; ++kind) {
+                    std::vector<float> v(static_cast<size_t>(n));
+                    for (float & x : v) {
+                        x = static_cast<float>(static_cast<double>(r2() % 4000001u) * 1e-5 - 30.0);
+                    }
+                    const size_t i0 = static_cast<size_t>(r2() % static_cast<uint64_t>(n)), i1 = static_cast<size_t>(r2() % static_cast<uint64_t>(n));
+                    if (kind == 1) { v[i0] = 12.0f; v[i1] = 12.0f; }
+                    if (kind == 2) { v[i0] = inf; }
+                    if (kind == 3) { v[i0] = -inf; }
+                    if (kind == 4) { v[i0] = nan; }
+                    if (kind == 5) { v[i0] = nan; v[i1] = -inf; }
+                    if (kind == 6) { std::fill(v.begin(), v.end(), -3.5f); }
+                    double mx0 = 0.0, z0 = 0.0, s0 = 0.0;
+                    int32_t id0 = -1;
+                    int bad0 = -1;
+                    const bool ok0 = scan_logits_plain(v.data(), n, mx0, id0, z0, s0, bad0);
+                    for (int level = 1; level <= scan_level(); ++level) {
+                        double mx1 = 0.0, z1 = 0.0, s1 = 0.0;
+                        int32_t id1 = -1;
+                        int bad1 = -1;
+                        const bool ok1 = versions[level](v.data(), n, mx1, id1, z1, s1, bad1);
+                        if (ok1 != ok0 || bad1 != bad0 ||
+                            (ok0 && (id1 != id0 || mx1 != mx0 || std::fabs(z1 - z0) > 1e-12 * z0 || std::fabs(s1 - s0) > 1e-12 * (std::fabs(s0) + 1.0)))) {
+                            err = "gen selftest (1a2) vector scan differs from the plain loop: version " + std::to_string(level) + ", " +
+                                  std::to_string(n) + " logits, kind " + std::to_string(kind);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+#endif
 
         // (1b) Exact top_p boundaries: probs = [0.6, 0.3, 0.1]
         //   top_p = 0.6     -> nucleus {0}
