@@ -41,12 +41,14 @@ These are stored values. They are counted, but cannot be derived again from this
 | `runs/1048576-speed-long.json` | speed tests: length, timings and SHA-256 of the long texts. `question` is the far question whose topic the text is about. The texts quote the transcripts and are not included, and neither are the prompts |
 | `runs/1048576-long-text-reading.json` | second and third speed tests: what two LLM judges said about 36 pairs of long texts, without knowing the settings: which text is better, and which is broken |
 | `runs/1048576-release.json` | check of the published build: the questions and long texts of the third speed test again, through `tatkv ask`, with the patched llama.cpp and with the release package (`unmodified`), and the long texts of the second test with the settings of v0.1 and the release package (`texts_v01`). `texts_first` are the long texts of the first run of this check, when the engine still chose tokens with a slow loop |
+| `runs/1048576-release-021.json` | the same check with the Windows engine of v0.2.1 and the release package, each long text once |
 | `runs/prefill-builds.json` | the first 45,056 tokens of the text, prefilled with our own build, the release package and the patched build: time, and SHA-256 of the saved pages and states |
 | `runs/1048576-several-places.json` | 160 questions with evidence in two to five places, and every answer in ten forms with its automatic score. `part`: 40 questions to choose the best form for TAT-KV and the best one for plain RAG, 120 for the comparison of the two |
 | `runs/1048576-explanations.json` | 45 explanations in five forms: which of the expected facts appear in the text, length, time and SHA-256. The prompts, the texts and the expected facts are not included |
 | `runs/1048576-code.json` | HumanEval+: which tasks passed the original tests (`passed_base`) and the Plus tests (`passed_plus`), length and time |
+| `runs/8128-nvidia-l4.json` | the only run on an NVIDIA card: machine, libraries, prefill of 8,128 tokens, and three questions without drafting and with the defaults |
 | `rescoring.json` | the answers to the far questions, scored again by an LLM judge (one judgment per answer) |
-| `verify.py`, `speed_test.py`, `release.py`, `other_tests.py`, `stats.py` | the check described above |
+| `verify.py`, `speed_test.py`, `release.py`, `other_tests.py`, `nvidia.py`, `stats.py` | the check described above |
 | `mark.py`, `mark_list.py` | scoring |
 
 ## Terms in the records

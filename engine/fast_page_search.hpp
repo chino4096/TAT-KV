@@ -51,6 +51,13 @@
 #define FPS_NAMESPACE fps
 #endif
 
+// GCC compiles only the marked functions for AVX-512; MSVC needs no such mark. They run only after init() accepted the CPU.
+#ifdef _MSC_VER
+#define FPS_AVX512
+#else
+#define FPS_AVX512 __attribute__((target("avx512f,avx512dq,avx512vnni")))
+#endif
+
 namespace FPS_NAMESPACE {
 
 struct Config {
@@ -132,7 +139,7 @@ private:
 };
 
 // Pure AVX-512F + AVX/SSE2 horizontal max across 16 FP32 lanes.
-inline float hmax512_ps(__m512 v) noexcept {
+FPS_AVX512 inline float hmax512_ps(__m512 v) noexcept {
     const __m256 lo = _mm512_castps512_ps256(v);
     const __m256 hi = _mm512_extractf32x8_ps(v, 1);
     const __m256 m256 = _mm256_max_ps(lo, hi);
@@ -144,7 +151,7 @@ inline float hmax512_ps(__m512 v) noexcept {
 }
 
 // Fast AVX-512F exp(x) for x <= 0 (matching int8_search_bench.cpp, max rel err ~2e-7).
-inline __m512 exp512(__m512 x) noexcept {
+FPS_AVX512 inline __m512 exp512(__m512 x) noexcept {
     x = _mm512_max_ps(x, _mm512_set1_ps(-87.0f));
     const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504f)), 8);
     __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693359375f), x);
@@ -162,7 +169,7 @@ inline __m512 exp512(__m512 x) noexcept {
 
 // Quantize one 256-dim FP32 K vector -> signed int8 [-127, 127], exact int32 sum, FP32 scale.
 // Returns false iff any input element is NaN/Inf. `dst_i8` must be 64-byte aligned.
-inline bool quantize_k_row_256(
+FPS_AVX512 inline bool quantize_k_row_256(
     const float* src,
     int8_t* dst_i8,
     int32_t& k_sum_out,
@@ -225,7 +232,7 @@ inline bool quantize_k_row_256(
 
 // Quantize one 256-dim FP32 Q vector -> unsigned uint8 (signed [-127, 127] + 128) and scaled q_scale.
 // Returns false iff any input element is NaN/Inf or (amax / 127.0f) * attn_scale overflows.
-inline bool quantize_q_row_f32_256(
+FPS_AVX512 inline bool quantize_q_row_f32_256(
     const float* src,
     float attn_scale,
     uint8_t* dst_u8,
@@ -288,7 +295,7 @@ inline bool quantize_q_row_f32_256(
 
 // Quantize one 256-dim IEEE-754 binary16 (FP16) Q vector -> uint8 (+128) and scaled q_scale.
 // If `dst_f32_opt` is non-null (64-byte aligned), also stores the decoded FP32 Q vector there.
-inline bool quantize_q_row_f16_256(
+FPS_AVX512 inline bool quantize_q_row_f16_256(
     const uint16_t* src_h,
     float attn_scale,
     uint8_t* dst_u8,
@@ -396,7 +403,7 @@ inline void prepare_q_rerank_256(
 }
 
 // Validate that all 32 cos/sin entries in an x15_krot::Turn are finite (no NaN/Inf).
-inline bool is_turn_finite(const x15_krot::Turn& tr) noexcept {
+FPS_AVX512 inline bool is_turn_finite(const x15_krot::Turn& tr) noexcept {
     const __m512i exp_mask = _mm512_set1_epi32(0x7F800000);
     __mmask16 bad = 0;
     for (int k = 0; k < 2; ++k) {
@@ -1292,7 +1299,7 @@ private:
     // accumulating into `w.s`. Uses exact AVX-512 tail masking and non-finite check.
     // When SaveStats == true, records per-head Stage-1 max and sum for Stage-2 rest[h].
     template <bool SaveStats>
-    bool accumulate_softmax_block(
+    FPS_AVX512 bool accumulate_softmax_block(
         Work& w,
         const float* mx,
         int hb,
@@ -1358,7 +1365,7 @@ private:
     }
 
     // Stage-2 rerank over `K_cand` Stage-1-ranked pages stored in `w.top_pages[0..K_cand-1]`.
-    void run_layer_rerank(int L, Work& w, int n_cand, int K_cand) noexcept {
+    FPS_AVX512 void run_layer_rerank(int L, Work& w, int n_cand, int K_cand) noexcept {
         const std::size_t lu = static_cast<std::size_t>(L);
         const std::size_t mp = static_cast<std::size_t>(cfg_.max_pages);
         const std::size_t nl_kv = lu * static_cast<std::size_t>(cfg_.n_kv);
@@ -1804,7 +1811,7 @@ private:
     }
 
     template <bool DoRerank>
-    void run_layer_impl(int L, Work& w) noexcept {
+    FPS_AVX512 void run_layer_impl(int L, Work& w) noexcept {
         const std::size_t lu = static_cast<std::size_t>(L);
         const int N = n_pages_[lu];
         if (N <= 0) {

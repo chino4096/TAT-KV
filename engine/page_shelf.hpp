@@ -20,7 +20,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
+#include "platform.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -234,7 +234,7 @@ inline std::string wide_to_utf8(const std::wstring& wide) {
 }
 
 inline std::wstring parent_directory_or_dot(const std::wstring& path) {
-    const size_t pos = path.find_last_of(L"\\/");
+    const size_t pos = path.find_last_of(TAT_WSEP L"/");
     if (pos == std::wstring::npos) {
         return L".";
     }

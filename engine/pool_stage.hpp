@@ -3531,7 +3531,7 @@ inline bool run_pool_stage_self_tests(std::string & err) {
             err = "stage3 selftest 8Q: CreateDirectoryW failed";
             return false;
         }
-        const std::wstring ssd_w = dir_w + L"\\test.shelf";
+        const std::wstring ssd_w = dir_w + TAT_WSEP L"test.shelf";
         const std::string ssd_utf8 = tat_shelf::detail::wide_to_utf8(ssd_w);
         struct TempDirGuard {
             std::wstring dir;
@@ -3831,8 +3831,8 @@ inline bool run_pool_stage_self_tests(std::string & err) {
 
         // 8R(a) & 8R(b): delete-on-close (`keep=0`, `FILE_SHARE_DELETE`) vs preserve (`keep=1`)
         {
-            const std::wstring f_del = dir_w + L"\\del_on_close.shelf";
-            const std::wstring f_keep = dir_w + L"\\keep_on_close.shelf";
+            const std::wstring f_del = dir_w + TAT_WSEP L"del_on_close.shelf";
+            const std::wstring f_keep = dir_w + TAT_WSEP L"keep_on_close.shelf";
             guard.track(f_del);
             guard.track(f_keep);
 
@@ -3902,7 +3902,7 @@ inline bool run_pool_stage_self_tests(std::string & err) {
 
         // 8R(c): Audit invariance — RAM LRU contents/order AND all 17 stats identical before & after audit
         {
-            const std::wstring f_aud = dir_w + L"\\audit_inv.shelf";
+            const std::wstring f_aud = dir_w + TAT_WSEP L"audit_inv.shelf";
             guard.track(f_aud);
             const std::string f_aud_u8 = tat_shelf::detail::wide_to_utf8(f_aud);
             const uint32_t kNL = 4u, kPT = 64u, kKRB = 36u, kVRB = 36u;
@@ -3999,8 +3999,8 @@ inline bool run_pool_stage_self_tests(std::string & err) {
                 const uint32_t kL16 = 16u;
                 const uint32_t cbytes = chunk_cases[ci];
                 const uint32_t np = page_counts[ci];
-                const std::wstring f_all = dir_w + L"\\w16_all_" + std::to_wstring(ci) + L".shelf";
-                const std::wstring f_one = dir_w + L"\\w16_one_" + std::to_wstring(ci) + L".shelf";
+                const std::wstring f_all = dir_w + TAT_WSEP L"w16_all_" + std::to_wstring(ci) + L".shelf";
+                const std::wstring f_one = dir_w + TAT_WSEP L"w16_one_" + std::to_wstring(ci) + L".shelf";
                 guard.track(f_all);
                 guard.track(f_one);
 
@@ -4078,8 +4078,8 @@ inline bool run_pool_stage_self_tests(std::string & err) {
             }
 
             // Also verify `ShelfTiered` with `eager_open_ssd=true` vs `eager_open_ssd=false`
-            const std::wstring f_eag = dir_w + L"\\eager.shelf";
-            const std::wstring f_laz = dir_w + L"\\lazy.shelf";
+            const std::wstring f_eag = dir_w + TAT_WSEP L"eager.shelf";
+            const std::wstring f_laz = dir_w + TAT_WSEP L"lazy.shelf";
             guard.track(f_eag);
             guard.track(f_laz);
             const uint32_t kNL = 4u, kPT = 64u, kKRB = 36u, kVRB = 36u;
@@ -4126,7 +4126,7 @@ inline bool run_pool_stage_self_tests(std::string & err) {
 
         // 8R(e): Merged 1-call `text+attn` fetch == 2-call 0-bit parity + fail-closed collision check
         {
-            const std::wstring f_cmb = dir_w + L"\\combined.shelf";
+            const std::wstring f_cmb = dir_w + TAT_WSEP L"combined.shelf";
             guard.track(f_cmb);
             const std::string f_cmb_u8 = tat_shelf::detail::wide_to_utf8(f_cmb);
             const uint32_t kNL = 4u, kF = 10u, kPT = 64u, kKRB = 36u, kVRB = 36u;
@@ -4290,7 +4290,7 @@ inline bool run_pool_stage_self_tests(std::string & err) {
         // 8R(f): `--fault shelf-ssd-corrupt` skips RAM-cached chunks, corrupts ONLY SSD-only chunk,
         //        and never miscounts a non-checksum failure as `fault_state.injected`.
         {
-            const std::wstring f_flt = dir_w + L"\\fault_ssd.shelf";
+            const std::wstring f_flt = dir_w + TAT_WSEP L"fault_ssd.shelf";
             guard.track(f_flt);
             const std::string f_flt_u8 = tat_shelf::detail::wide_to_utf8(f_flt);
             const uint32_t kNL = 4u, kF = 10u, kPT = 64u, kKRB = 36u, kVRB = 36u;
@@ -4450,7 +4450,7 @@ inline bool run_pool_stage_self_tests(std::string & err) {
         //        a subsequent `fetch(...)` with 0-bit exact payload bytes (and `create_new_only`
         //        open failure on a pre-existing `keep=1` file never deletes that file).
         {
-            const std::wstring f_exc = dir_w + L"\\sink_exc.shelf";
+            const std::wstring f_exc = dir_w + TAT_WSEP L"sink_exc.shelf";
             guard.track(f_exc);
             const std::string f_exc_u8 = tat_shelf::detail::wide_to_utf8(f_exc);
             const uint32_t kNL = 4u, kPT = 64u, kKRB = 36u, kVRB = 36u;
@@ -4583,7 +4583,7 @@ inline bool run_pool_stage_self_tests(std::string & err) {
 
             // (g3) `OpenHandlesGuard`: failed `create_new_only` open on an existing `keep=1` file
             //      MUST fail with `FileExists` and MUST NOT delete the pre-existing file!
-            const std::wstring f_exist = dir_w + L"\\preexisting_keep.shelf";
+            const std::wstring f_exist = dir_w + TAT_WSEP L"preexisting_keep.shelf";
             guard.track(f_exist);
             {
                 tat_shelf::ShelfConfig sc1;

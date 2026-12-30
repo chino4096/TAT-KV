@@ -32,7 +32,19 @@
 #if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
 #include <immintrin.h>
 #include <intrin.h>
-#define X13_GEN_VECTOR 1  // vector versions of scan_logits (they need the vector exp() of Visual C++)
+#define X13_GEN_VECTOR 1  // vector versions of scan_logits, with the vector exp() of Visual C++
+#define X13_GEN_AVX2
+#define X13_GEN_AVX512
+#define X13_GEN_EXP256 _mm256_exp_pd
+#define X13_GEN_EXP512 _mm512_exp_pd
+#elif defined(__GNUC__) && defined(__x86_64__)
+#include <cpuid.h>
+#include <immintrin.h>
+#define X13_GEN_VECTOR 1  // the same with g++ and clang, with the exp() below
+#define X13_GEN_AVX2 __attribute__((target("avx2,fma,bmi")))
+#define X13_GEN_AVX512 __attribute__((target("avx512f,avx512dq,bmi")))
+#define X13_GEN_EXP256 exp_avx2
+#define X13_GEN_EXP512 exp_avx512
 #endif
 
 namespace x13_gen {
@@ -1010,8 +1022,42 @@ inline bool scan_logits_plain(const float * logits, int vocab, double & mx, int3
     return true;
 }
 
+#if defined(X13_GEN_VECTOR) && !defined(_MSC_VER)
+// exp(x) for x <= 0: x = n ln 2 + r, the series of exp(r) up to r^13, times 2^n. Below -708 the result is 0.
+constexpr double kExpSeries[14] = {1.0, 1.0, 1.0 / 2, 1.0 / 6, 1.0 / 24, 1.0 / 120, 1.0 / 720, 1.0 / 5040, 1.0 / 40320, 1.0 / 362880,
+                                   1.0 / 3628800, 1.0 / 39916800, 1.0 / 479001600, 1.0 / 6227020800.0};
+constexpr double kExpLowest = -708.0, kExpLog2E = 1.4426950408889634, kExpLn2High = 6.93147180369123816490e-01, kExpLn2Low = 1.90821492927058770002e-10;
+
+X13_GEN_AVX2 inline __m256d exp_avx2(__m256d x) {
+    const __m256d lowest = _mm256_set1_pd(kExpLowest), zero = _mm256_cmp_pd(x, lowest, _CMP_LT_OQ);
+    x = _mm256_max_pd(x, lowest);
+    const __m256d n = _mm256_round_pd(_mm256_mul_pd(x, _mm256_set1_pd(kExpLog2E)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256d r = _mm256_fnmadd_pd(n, _mm256_set1_pd(kExpLn2Low), _mm256_fnmadd_pd(n, _mm256_set1_pd(kExpLn2High), x));
+    __m256d p = _mm256_set1_pd(kExpSeries[13]);
+    for (int i = 12; i >= 0; --i) {
+        p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(kExpSeries[i]));
+    }
+    // n is added to the exponent bits: 2^52 + 2^51 puts it into the lowest bits, the shift moves it to the exponent
+    const __m256i e = _mm256_slli_epi64(_mm256_castpd_si256(_mm256_add_pd(n, _mm256_set1_pd(6755399441055744.0))), 52);
+    return _mm256_andnot_pd(zero, _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(p), e)));
+}
+
+X13_GEN_AVX512 inline __m512d exp_avx512(__m512d x) {
+    const __m512d lowest = _mm512_set1_pd(kExpLowest);
+    const __mmask8 keep = _mm512_cmp_pd_mask(x, lowest, _CMP_GE_OQ);
+    x = _mm512_max_pd(x, lowest);
+    const __m512d n = _mm512_roundscale_pd(_mm512_mul_pd(x, _mm512_set1_pd(kExpLog2E)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512d r = _mm512_fnmadd_pd(n, _mm512_set1_pd(kExpLn2Low), _mm512_fnmadd_pd(n, _mm512_set1_pd(kExpLn2High), x));
+    __m512d p = _mm512_set1_pd(kExpSeries[13]);
+    for (int i = 12; i >= 0; --i) {
+        p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(kExpSeries[i]));
+    }
+    return _mm512_maskz_scalef_pd(keep, p, n);
+}
+#endif
+
 #ifdef X13_GEN_VECTOR
-inline bool scan_logits_avx512(const float * logits, int vocab, double & mx, int32_t & best_id, double & z, double & s, int & bad_id) {
+X13_GEN_AVX512 inline bool scan_logits_avx512(const float * logits, int vocab, double & mx, int32_t & best_id, double & z, double & s, int & bad_id) {
     int k = 0;
     __m512 vm = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
     __mmask16 bad = 0;
@@ -1049,7 +1095,7 @@ inline bool scan_logits_avx512(const float * logits, int vocab, double & mx, int
     __m512d vz = _mm512_setzero_pd(), vs = _mm512_setzero_pd();
     for (k = 0; k + 8 <= vocab; k += 8) {
         const __m512d d = _mm512_sub_pd(_mm512_cvtps_pd(_mm256_loadu_ps(logits + k)), vmx);
-        const __m512d e = _mm512_exp_pd(d);
+        const __m512d e = X13_GEN_EXP512(d);
         vz = _mm512_add_pd(vz, e);
         vs = _mm512_fmadd_pd(e, d, vs);
     }
@@ -1064,7 +1110,7 @@ inline bool scan_logits_avx512(const float * logits, int vocab, double & mx, int
     return true;
 }
 
-inline bool scan_logits_avx2(const float * logits, int vocab, double & mx, int32_t & best_id, double & z, double & s, int & bad_id) {
+X13_GEN_AVX2 inline bool scan_logits_avx2(const float * logits, int vocab, double & mx, int32_t & best_id, double & z, double & s, int & bad_id) {
     int k = 0;
     const __m256 zero = _mm256_setzero_ps();
     __m256 vm = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
@@ -1105,7 +1151,7 @@ inline bool scan_logits_avx2(const float * logits, int vocab, double & mx, int32
     __m256d vz = _mm256_setzero_pd(), vs = _mm256_setzero_pd();
     for (k = 0; k + 4 <= vocab; k += 4) {
         const __m256d d = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(logits + k)), vmx);
-        const __m256d e = _mm256_exp_pd(d);
+        const __m256d e = X13_GEN_EXP256(d);
         vz = _mm256_add_pd(vz, e);
         vs = _mm256_fmadd_pd(e, d, vs);
     }
@@ -1126,6 +1172,7 @@ inline bool scan_logits_avx2(const float * logits, int vocab, double & mx, int32
 // 2 = AVX-512 F + DQ, 1 = AVX2 + FMA, 0 = neither; the operating system must save the registers
 inline int scan_level() {
     static const int level = [] {
+#ifdef _MSC_VER
         int r[4];
         __cpuid(r, 0);
         const int top = r[0];
@@ -1135,6 +1182,14 @@ inline int scan_level() {
         __cpuidex(r, 7, 0);
         if (wide && (r[1] & (1 << 16)) && (r[1] & (1 << 17))) return 2;
         return (r[1] & (1 << 5)) ? 1 : 0;
+#else
+        unsigned a = 0, b = 0, c = 0, d = 0, saved = 0, high = 0;
+        if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & (1u << 27)) || !(c & (1u << 12))) return 0;
+        __asm__ __volatile__("xgetbv" : "=a"(saved), "=d"(high) : "c"(0));
+        if ((saved & 0x6u) != 0x6u || !__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 0;
+        if ((saved & 0xE6u) == 0xE6u && (b & (1u << 16)) && (b & (1u << 17))) return 2;
+        return (b & (1u << 5)) ? 1 : 0;
+#endif
     }();
     return level;
 }
@@ -2367,6 +2422,24 @@ inline bool run_gen_self_tests(std::string & err) {
 #ifdef X13_GEN_VECTOR
         // (1a2) The vector versions of the scan: the same answer, id, maximum and bad logit as the plain loop, sums equal up to rounding
         {
+            for (const float far : {-1.0f, -50.0f, -700.0f, -707.9f, -708.1f, -745.0f, -5000.0f, -1e30f}) {  // sums of very unlikely tokens
+                std::vector<float> v(33u, far);
+                v[17] = 0.0f;
+                double m0 = 0.0, z0 = 0.0, s0 = 0.0;
+                int32_t i0 = -1;
+                int b0 = -1;
+                if (!scan_logits_plain(v.data(), 33, m0, i0, z0, s0, b0)) return false;
+                for (int level = 1; level <= scan_level(); ++level) {
+                    double m1 = 0.0, z1 = 0.0, s1 = 0.0;
+                    int32_t i1 = -1;
+                    int b1 = -1;
+                    if (!(level == 2 ? scan_logits_avx512 : scan_logits_avx2)(v.data(), 33, m1, i1, z1, s1, b1) || i1 != 17 || m1 != 0.0 ||
+                        std::fabs(z1 - z0) > 1e-14 * z0 || std::fabs(s1 - s0) > 1e-13 * std::fabs(s0) + 1e-300) {
+                        err = "gen selftest (1a2) vector exp differs: version " + std::to_string(level) + ", logit " + std::to_string(far);
+                        return false;
+                    }
+                }
+            }
             using ScanFn = bool (*)(const float *, int, double &, int32_t &, double &, double &, int &);
             const ScanFn versions[3] = {scan_logits_plain, scan_logits_avx2, scan_logits_avx512};
             const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();

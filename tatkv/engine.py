@@ -1,4 +1,4 @@
-"""Starts the engine (mini_engine.exe) and talks to it through its standard input and output."""
+"""Starts the engine (mini_engine) and talks to it through its standard input and output."""
 from __future__ import annotations
 
 import collections
@@ -11,12 +11,22 @@ import threading
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+WINDOWS = os.name == 'nt'
+
 
 class EngineError(RuntimeError):
     pass
 
 
+def proc_number(file: str, name: str) -> int:
+    """One number of a file in /proc (Linux), such as `MemAvailable:  123 kB`."""
+    return int(re.search(r'^%s:\s*(\d+)' % name, Path(file).read_text('ascii'), re.M).group(1))
+
+
 def free_ram_gib() -> float:
+    if not WINDOWS:
+        return proc_number('/proc/meminfo', 'MemAvailable') / 2 ** 20
+
     class Status(ctypes.Structure):
         _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong)] + [
             (n, ctypes.c_ulonglong) for n in ('total', 'free', 'page_total', 'page_free', 'virtual_total', 'virtual_free', 'extended')]
@@ -28,10 +38,11 @@ def free_ram_gib() -> float:
 
 
 def environment_of(config: dict) -> Dict[str, str]:
-    """The environment for the programs that load llama.cpp: the switches of the config file, and the folders of the libraries first in PATH."""
+    """The environment for the programs that load llama.cpp: the switches of the config file, and the folders of the libraries first where the system looks for them."""
     env = dict(os.environ)
     env.update(config.get('environment', {}))                  # switches of a patched llama.cpp
-    env['PATH'] = os.pathsep.join(str(x) for x in [config['library_dir'], *config.get('extra_path', []), env.get('PATH', '')])
+    search = 'PATH' if WINDOWS else 'LD_LIBRARY_PATH'
+    env[search] = os.pathsep.join(str(x) for x in [config['library_dir'], *config.get('extra_path', []), env.get(search, '')] if x)
     return env
 
 
@@ -46,8 +57,9 @@ class Engine:
         command = [config['engine'], '--model', config['model'], '--dll-dir', str(library), '--manifest', config['manifest'],
                    '--device', config['device'], '--ngl', str(config['gpu_layers'])] + [str(a) for a in arguments]
         # An own process group: Ctrl+C stops the front end, which then closes the engine in an orderly way.
+        group = dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) if WINDOWS else dict(start_new_session=True)
         self.process = subprocess.Popen(command, cwd=library, env=environment_of(config), stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=self._log, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                                        stdout=subprocess.PIPE, stderr=self._log, **group)
         self._ready = False
 
     def __enter__(self) -> 'Engine':
@@ -82,6 +94,11 @@ class Engine:
 
     def written_bytes(self) -> int:
         """Bytes the engine has written to disk so far (the page file has its full size from the start)."""
+        if not WINDOWS:
+            try:
+                return proc_number('/proc/%d/io' % self.process.pid, 'wchar')
+            except (OSError, AttributeError):    # the engine has ended, or this system does not count
+                return 0
         counters = (ctypes.c_ulonglong * 6)()
         ok = ctypes.windll.kernel32.GetProcessIoCounters(ctypes.c_void_p(int(self.process._handle)), ctypes.byref(counters))
         return counters[4] if ok else 0
@@ -138,7 +155,7 @@ class Engine:
 
 def tokenize_file(config: dict, path: Path) -> List[int]:
     """Token ids of a UTF-8 text file (llama-tokenize from the same build). Text that looks like a control token stays text."""
-    tool = Path(config['library_dir']) / 'llama-tokenize.exe'
+    tool = Path(config['library_dir']) / ('llama-tokenize.exe' if WINDOWS else 'llama-tokenize')
     done = subprocess.run([str(tool), '-m', config['model'], '-f', str(path), '--ids', '--no-bos', '--no-parse-special', '--log-disable'],
                           cwd=tool.parent, env=environment_of(config), stdin=subprocess.DEVNULL, capture_output=True)
     found = re.search(rb'\[([0-9,\s]*)\]', done.stdout)

@@ -22,7 +22,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "platform.hpp"
 
 #include "llama-ext.h"
 #include "llama.h"
@@ -34,8 +34,13 @@ namespace x15_mtp {
 constexpr int32_t kNoDraftVocabFunction = -100;
 inline int32_t set_draft_vocab_if_there(llama_context * ctx, const int32_t * ids, int32_t n_ids) {
     using fn_t = int32_t (*)(llama_context *, const int32_t *, int32_t);
-    const HMODULE h = GetModuleHandleA("llama.dll");
-    const FARPROC f = h == nullptr ? nullptr : GetProcAddress(h, "?llama_mtp_set_draft_vocab@@YAHPEAUllama_context@@PEBHH@Z");
+#ifdef _WIN32
+    const char * const name = "?llama_mtp_set_draft_vocab@@YAHPEAUllama_context@@PEBHH@Z";
+#else
+    const char * const name = "_Z25llama_mtp_set_draft_vocabP13llama_contextPKii";
+#endif
+    const HMODULE h = GetModuleHandleA(TAT_LIBRARY("llama"));
+    const FARPROC f = h == nullptr ? nullptr : GetProcAddress(h, name);
     return f == nullptr ? kNoDraftVocabFunction : reinterpret_cast<fn_t>(reinterpret_cast<void *>(f))(ctx, ids, n_ids);
 }
 
@@ -180,7 +185,7 @@ public:
         if (!draft_vocab.empty()) {
             const int32_t rc = set_draft_vocab_if_there(ctx_, draft_vocab.data(), static_cast<int32_t>(draft_vocab.size()));
             if (rc != 0) {
-                err = rc == kNoDraftVocabFunction ? std::string("MTP_INIT_FAIL: this llama.dll has no llama_mtp_set_draft_vocab; run without --mtp-vocab-file")
+                err = rc == kNoDraftVocabFunction ? std::string("MTP_INIT_FAIL: this " TAT_LIBRARY("llama") " has no llama_mtp_set_draft_vocab; run without --mtp-vocab-file")
                                                   : "MTP_INIT_FAIL: llama_mtp_set_draft_vocab returned " + std::to_string(rc);
                 release();
                 return false;

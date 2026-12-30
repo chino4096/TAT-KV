@@ -7,7 +7,8 @@ Every short free answer is scored again from its text. These are stored values, 
 derived again: teacher-forced results (all_tokens_first), the remarks about the pages and the evidence, the labels in rescoring.json, the
 remark `repeating`, the facts found in the explanations, and the passed tests of the code.
 
-The speed tests are in speed_test.py, the check of the published build in release.py, the smaller tests in other_tests.py.
+The speed tests are in speed_test.py, the check of the published build in release.py, the smaller tests in other_tests.py,
+the run on an NVIDIA card in nvidia.py.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mark  # noqa: E402
+import nvidia  # noqa: E402
 import other_tests  # noqa: E402
 import release  # noqa: E402
 import speed_test  # noqa: E402
@@ -75,6 +77,7 @@ class Records:
         speed_test.check(self)
         release.check(self)
         other_tests.check(self)
+        nvidia.check(self)
 
     def ids(self, *sets: str) -> list:
         return [i for i, q in self.questions.items() if q['set'] in sets]
@@ -401,6 +404,8 @@ def measure() -> tuple:
     built, published, release_said = release.measure(r)
     decode_chart = {'v01': fast['chart']['v01'], 'plain': built['plain_chart'], 'strict': fast['chart']['strict'], 'default': fast['chart']['default']}
     tables, other_said = other_tests.measure(r)
+    for part, new in zip((tables, other_said), nvidia.measure(r)):
+        part |= new
     headline = [
         '- **Decode at 1,048,576 tokens: %.0f tok/s** on texts of up to 300 tokens, counted after the first token, with the defaults of v0.2 and the llama.cpp patch of this repository; %.0f tok/s with the defaults and the unmodified release of llama.cpp, %.0f tok/s with the settings of v0.1. The defaults use *relaxed* drafting, which also keeps some tokens that are not the first choice of the model. With strict drafting (greedy decoding) and the patch it was %.0f tok/s' % (fast['default'], built['plain_chart'][0], fast['first_v01'], fast['strict']),
         '- **Far-context QA at 1,048,576 tokens: %s correct** on short questions with evidence in one place, with the defaults of v0.2: fetched KV plus the text of 8 windows. With the fetched KV alone it was %s, or %s with the two-shot prompt of the pre-registered test. With KV fetch disabled, the two-shot prompt gave %s' % (share(fast['far'], len(ids)), share(fast['far_kv'], len(ids)), share(*far), share(*nothing)),

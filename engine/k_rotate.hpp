@@ -12,7 +12,11 @@
 // in the same order, so both produce identical bytes (tests/test_k_rotate.cpp). The CPU decides at run time.
 #pragma once
 #include <immintrin.h>
+#ifdef _MSC_VER
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +39,11 @@ struct Turn {
 };
 
 // ---------------------------------------------------------------- AVX-512
+// GCC compiles these functions for AVX-512 only here; MSVC needs no such mark.
+#ifndef _MSC_VER
+#pragma GCC push_options
+#pragma GCC target("avx512f")
+#endif
 namespace avx512 {
 
 inline void unpack(const uint8_t * p, __m512 * v) {            // 8 blocks x (half-float scale + 32 four-bit codes)
@@ -132,6 +141,9 @@ inline void rotate_mean(const float * src, float * dst, size_t n_heads, const Tu
 }
 
 }  // namespace avx512
+#ifndef _MSC_VER
+#pragma GCC pop_options
+#endif
 
 // ---------------------------------------------------------------- AVX2 + FMA: one 16-float vector is a pair of 8-float vectors
 namespace avx2 {
@@ -210,8 +222,12 @@ inline void pack(const V * v, uint8_t * p) {
                 hit |= static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(ax[i], q, _CMP_EQ_OQ))) << (8 * i);
                 _mm256_store_ps(t + 8 * i, x[i]);
             }
+#ifdef _MSC_VER
             unsigned long first = 0;
             _BitScanForward(&first, hit);
+#else
+            const int first = hit != 0u ? __builtin_ctz(hit) : 0;  // 0: only if a value is not a number
+#endif
             m = t[first];
         }
         const float d = m / -8.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
@@ -262,6 +278,7 @@ inline void rotate_mean(const float * src, float * dst, size_t n_heads, const Tu
 // AVX-512F, and an operating system that saves its registers
 inline bool cpu_has_avx512f() {
     static const bool yes = [] {
+#ifdef _MSC_VER
         int r[4];
         __cpuid(r, 0);
         if (r[0] < 7) return false;
@@ -269,6 +286,12 @@ inline bool cpu_has_avx512f() {
         if (!(r[2] & (1 << 27)) || (_xgetbv(0) & 0xE6) != 0xE6) return false;
         __cpuidex(r, 7, 0);
         return (r[1] & (1 << 16)) != 0;
+#else
+        unsigned a = 0, b = 0, c = 0, d = 0, saved = 0, high = 0;
+        if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & (1u << 27))) return false;
+        __asm__ __volatile__("xgetbv" : "=a"(saved), "=d"(high) : "c"(0));
+        return (saved & 0xE6u) == 0xE6u && __get_cpuid_count(7, 0, &a, &b, &c, &d) != 0 && (b & (1u << 16)) != 0;
+#endif
     }();
     return yes;
 }

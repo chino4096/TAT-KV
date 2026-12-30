@@ -5,6 +5,8 @@ unmodified:  the release package of llama.cpp. The long texts were written once,
 
 All of this was done twice. In the first run, the engine chose the next token with a slow loop; its long texts are kept as texts_first.
 
+v0.2.1 changed the engine for Linux and NVIDIA. Its Windows engine repeated the check with the release package.
+
 The prefill of a shorter text was timed with these two builds and with our own build, which was used for most measurements.
 """
 from __future__ import annotations
@@ -15,7 +17,7 @@ import mark
 from speed_test import DEFAULT, FAR, HASH, LENGTH, NEAR, rate
 from stats import OWN_BUILD, load, row
 
-RELEASE, PREFILL = 'runs/1048576-release.json', 'runs/prefill-builds.json'
+RELEASE, PREFILL, LATER = 'runs/1048576-release.json', 'runs/prefill-builds.json', 'runs/1048576-release-021.json'
 BUILDS = {'patched': (1, 2), 'unmodified': (1,)}
 
 
@@ -51,6 +53,24 @@ def check(r) -> None:
     if set(r.prefill) != set(libraries) or len({(x['tokens'], x['tokens_sha256'], x['engine_sha256']) for x in r.prefill.values()}) != 1 \
             or any(abs(x['tokens'] / x['read_seconds'] - x['tokens_per_second']) > 0.01 or x['dll_manifest_sha256'] != libraries.get(build) for build, x in r.prefill.items()):
         r.problems.append('%s: other builds or texts than described' % PREFILL)
+    r.later = load(LATER)
+    r.later_short, r.later_long = r.unique(LATER, 'answers', lambda x: x['question']), r.unique(LATER, 'texts', lambda x: x['question'])
+    r.same(LATER, r.later_short, r.ids(*FAR, *NEAR))
+    r.same(LATER, r.later_long, r.topics[3])
+    if r.later['dll_manifest_sha256'] != libraries['release'] or not HASH.fullmatch(r.later['engine_sha256']) or r.later['engine_sha256'] == r.builds['unmodified']['engine_sha256'] or type(r.later['vram_peak_gib']) is not float or not 0 < r.later['vram_peak_gib'] < 16:
+        r.problems.append('%s: another build than described' % LATER)
+    for i, x in r.later_short.items():
+        text, n, before = x.get('text'), x.get('n_generated'), r.release.get((i, 'unmodified'), {})
+        if i not in r.questions or not isinstance(text, str) or '\n' in text or type(n) is not int or not 1 <= n <= 32 or x.get('right') is not bool(mark.right(mark.first_line(text), r.questions[i]['expected'])) \
+                or x['n_prompt'] != before.get('n_prompt') or (text == before.get('text') and n != before['n_generated']) or not in_order(x):
+            r.problems.append('%s: no usable answer, or scored differently: %s' % (LATER, i))
+    for i, x in r.later_long.items():
+        if type(x.get('n_generated')) is not int or not LENGTH / 2 <= x['n_generated'] <= LENGTH or type(x.get('repeating')) is not bool or not HASH.fullmatch(str(x.get('text_sha256'))) or not in_order(x):
+            r.problems.append('%s: no usable record: %s' % (LATER, i))
+    written = {}        # what was counted in a text must be the same wherever the same text was written
+    for x in [*r.release_long.values(), *r.release_first.values(), *r.release_v01.values(), *r.later_long.values()]:
+        if written.setdefault(x.get('text_sha256'), (x.get('n_generated'), x.get('repeating'))) != (x.get('n_generated'), x.get('repeating')):
+            r.problems.append('%s, %s: the same text has another length, or repeats only in one record: %s' % (RELEASE, LATER, x['question']))
 
 
 def in_order(x: dict) -> bool:
@@ -66,6 +86,7 @@ SAID = {
     'publishedv01': 'With the settings of v0.1, the release package wrote the 24 long texts of the second speed test (below) at %(v01).1f tok/s and our own build at %(v01_own).1f tok/s; %(v01_same)d of the 24 texts were identical. Part of the difference is the newer engine: choosing a token took %(v01_sample).1f ms instead of %(v01_own_sample).1f ms. The rest, mostly llama.cpp, took %(v01_rest).1f ms per token with the release package and %(v01_own_rest).1f ms with our own build',
     'publishedwhole': 'a short question took %(whole).1f s (median) from the question to the end of the answer',
     'publishedfirst': 'This is the second run of the check. The first run gave the same texts, but only at %(first).1f tok/s with the patch and %(plain_first).1f tok/s with the release package: the engine is compiled for AVX2 here, and chose each token in a plain loop over the whole vocabulary, which took %(first_ms).1f ms; the engine of the third test used AVX-512. The published engine now picks vector code for the CPU at run time (%(now_ms).1f ms), and everything was measured again',
+    'sameanswers': 'On Windows, the engine still computes the same: with the release package, %(later)d of the %(later_of)d short answers and %(later_long)d of the %(later_long_of)d long texts of the [check of v0.2](#speed-tests-since-v02) came out identical, at %(later_speed).1f tok/s (v0.2: %(later_before).1f)',
     'prefill': 'A text of %(tokens)s tokens was prefilled at %(prefill_own).0f tok/s with our own build and at %(prefill).0f tok/s with the release package, and the saved KV pages were %(alike)s',
     'prefillpatched': 'The prefill of a text of %(tokens)s tokens ran at %(prefill_patched).0f tok/s with the patched build and its switches, at %(prefill).0f tok/s with the release package, and at %(prefill_own).0f tok/s with our own build, which was compiled on the same PC as the patched one. Longer texts were not prefilled with the patch',
 }
@@ -98,6 +119,10 @@ def measure(r) -> tuple:
     v01, v01_own = [r.release_v01[i] for i in good], [own[i] for i in good]
     numbers |= dict(v01_sample=choosing(v01), v01_own_sample=choosing(v01_own), v01_rest=1000 / rate(v01) - choosing(v01), v01_own_rest=1000 / rate(v01_own) - choosing(v01_own),
                     first_ms=choosing([*r.release_first.values()]), now_ms=choosing([*r.release_long.values()]))
+    good = [i for i, x in r.later_long.items() if not x['repeating'] and not r.release_long[i, 'unmodified', 1]['repeating']]
+    numbers |= dict(later=sum(x['text'] == r.release[i, 'unmodified']['text'] for i, x in r.later_short.items()), later_of=len(r.later_short),
+                    later_long=sum(x['text_sha256'] == r.release_long[i, 'unmodified', 1]['text_sha256'] for i, x in r.later_long.items()), later_long_of=len(r.later_long),
+                    later_speed=rate([r.later_long[i] for i in good]), later_before=rate([r.release_long[i, 'unmodified', 1] for i in good]))
     a, b, c = (r.prefill[k] for k in ('own', 'release', 'patched'))
     numbers |= dict(v01=rate(v01), v01_own=rate(v01_own), v01_same=sum(x['text_sha256'] == own[i]['text_sha256'] for i, x in r.release_v01.items()),
                     tokens=format(a['tokens'], ','), prefill_own=a['tokens_per_second'], prefill=b['tokens_per_second'], prefill_patched=c['tokens_per_second'], alike='identical' if a['pages_sha256'] == b['pages_sha256'] else 'not bit-identical')

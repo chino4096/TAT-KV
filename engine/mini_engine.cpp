@@ -21,9 +21,7 @@
 #include "gen_loop.hpp"
 
 #define NOMINMAX
-#include <windows.h>
-#include <bcrypt.h>
-#include <psapi.h>
+#include "platform.hpp"  // <windows.h>, <bcrypt.h>, <psapi.h>, or the same calls on Linux
 
 #include <llama.h>
 #include <ggml.h>
@@ -67,8 +65,10 @@
 #include "session_shrink.hpp"
 #include "mtp_stage.hpp"
 
+#ifdef _MSC_VER
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "psapi.lib")
+#endif
 
 extern "C" bool mini_eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
 
@@ -707,9 +707,29 @@ struct VerifiedDllInfo {
     std::vector<std::pair<std::string, std::string>> dll_sha256s;
 };
 
+// Devices whose KV cache must be in GPU memory
+bool is_gpu_device(const std::string & device) {
+    return device == "ROCm0" || device == "CUDA0";
+}
+
+// llama.cpp's libraries that must be the ones of the manifest. A GPU library belongs to them when the device needs it,
+// when the manifest lists it, or when it is loaded.
+std::vector<std::string> checked_libraries(const std::string & device, const std::string & manifest_text) {
+    std::vector<std::string> names = {TAT_LIBRARY("llama"), TAT_LIBRARY("ggml"), TAT_LIBRARY("ggml-base")};
+    const std::pair<const char *, const char *> gpu_libraries[] = {{TAT_LIBRARY("ggml-hip"), "ROCm0"}, {TAT_LIBRARY("ggml-cuda"), "CUDA0"}};
+    for (const auto & [library, its_device] : gpu_libraries) {
+        const std::string quoted = std::string("\"") + library + "\"";
+        if (device == its_device || manifest_text.find(quoted) != std::string::npos || GetModuleHandleA(library)) {
+            names.push_back(library);
+        }
+    }
+    return names;
+}
+
 bool verify_runtime_dlls(
     const std::string & dir,
     const std::string & manifest,
+    const std::string & device,
     const std::string & audit_path,
     VerifiedDllInfo & info_out
 ) {
@@ -723,8 +743,7 @@ bool verify_runtime_dlls(
     info_out.manifest_sha256 = sha256_file(manifest);
     std::ostringstream audit;
     audit << "manifest=" << manifest << " manifest_sha256=" << info_out.manifest_sha256 << "\n";
-    const char * names[] = {"llama.dll", "ggml.dll", "ggml-base.dll", "ggml-hip.dll"};
-    for (const char * name : names) {
+    for (const std::string & name : checked_libraries(device, text)) {
         std::regex re(std::string("\\\"name\\\"\\s*:\\s*\\\"") + name +
                       "\\\"[\\s\\S]{0,700}?\\\"sha256\\\"\\s*:\\s*\\\"([0-9A-Fa-f]{64})\\\"");
         std::smatch m;
@@ -732,7 +751,7 @@ bool verify_runtime_dlls(
             std::cerr << "ERROR manifest has no SHA-256 for " << name << "\n";
             return false;
         }
-        std::string path = dir + "\\" + name;
+        std::string path = dir + TAT_SEP + name;
         std::string expected = m[1].str();
         std::transform(expected.begin(), expected.end(), expected.begin(),
                        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
@@ -747,9 +766,9 @@ bool verify_runtime_dlls(
             std::cerr << "ERROR " << e.what() << "\n";
             return false;
         }
-        HMODULE h = GetModuleHandleA(name);
+        HMODULE h = GetModuleHandleA(name.c_str());
         if (!h) {
-            std::cerr << "ERROR expected DLL is not loaded before model load: " << name << "\n";
+            std::cerr << "ERROR expected DLL is not loaded before model load: " << name << "\n" << tat_why_not_loaded(path);
             return false;
         }
         char loaded[MAX_PATH] = {};
@@ -1796,6 +1815,9 @@ bool decode_stage3_pool_batch(
 
 bool run_self_tests() {
     std::string err;
+    if (!fps::FastPageSearch::cpu_supports_avx512_vnni()) {
+        std::cout << "selftest_note this CPU has no AVX-512 VNNI: the checks of the attention search are left out\n";
+    }
 
     // 1. KvSlotTracker: fetch reservation, scattered reuse, 2-run split page, mask cross-check,
     //    48-GDN seq_rm safety guard, 1-slot mismatch fail-closed.
@@ -1896,6 +1918,8 @@ bool run_self_tests() {
             x15_mini::classify_kv_cache_root_name("ROCm0#cache_k_l3#0", is_k, il) != -1 ||
             x15_mini::classify_kv_cache_root_name("CPU#cache_v_l63#1", is_k, il) != -1 ||
             x15_mini::classify_kv_cache_root_name("ROCm0#attn_inp_k_idxs#0", is_k, il) != 0 ||
+            x15_mini::classify_kv_cache_root_name("CUDA0#cache_k_l3#0", is_k, il) != -1 ||
+            x15_mini::unwrap_backend_tensor_name("CUDA0#attn_inp_k_idxs#0") != "attn_inp_k_idxs" ||
             x15_mini::classify_kv_cache_root_name("ffn_out-3", is_k, il) != 0) {
             std::cerr << "SELF_TEST_FAIL [3b: classify_kv_cache_root_name '#' rejection]\n";
             return false;
@@ -1907,7 +1931,10 @@ bool run_self_tests() {
             x15_mini::validate_kv_buffer_device(true, "ROCm0", "ROCm0", true, derr) ||
             x15_mini::validate_kv_buffer_device(false, "CPU", "ROCm0", true, derr) ||
             x15_mini::validate_kv_buffer_device(false, nullptr, "ROCm0", true, derr) ||
-            x15_mini::validate_kv_buffer_device(false, "ROCm0", "CPU", false, derr)) {
+            x15_mini::validate_kv_buffer_device(false, "ROCm0", "CPU", false, derr) ||
+            !x15_mini::validate_kv_buffer_device(false, "CUDA0", "CUDA0", true, derr) ||
+            x15_mini::validate_kv_buffer_device(true, "CUDA0", "CUDA0", true, derr) ||
+            x15_mini::validate_kv_buffer_device(false, "CPU", "CUDA0", true, derr)) {
             std::cerr << "SELF_TEST_FAIL [3c: validate_kv_buffer_device]\n";
             return false;
         }
@@ -3683,7 +3710,7 @@ void print_usage() {
         << "  mini_engine --model <gguf> --tokens <i32> --prefix <tok> [--probe-end <tok>]\n"
         << "              --ctx <slots> [--batch 128] [--chunk 2048] [--window-pages 64]\n"
         << "              [--scaffold-file <path>] [--fetch-slots 0]\n"
-        << "              --device <CPU|ROCm0> --ngl <N> [--threads <N>] --out <new-dir>\n"
+        << "              --device <CPU|ROCm0|CUDA0> --ngl <N> [--threads <N>] --out <new-dir>\n"
         << "              [--probe-tokens <i32>] [--pos-test <pos>] [--time-limit-s <sec>]\n"
         << "              [--fetch none|text|pool] [--text-m 8] [--text-lo 1] [--text-cap 58]\n"
         << "              [--exclude-pages <list_or_file>] [--dump-visible <path>] [--probe-batch <N>]\n"
@@ -4974,7 +5001,7 @@ int main(int argc, char ** argv) {
             }
             report.total_seconds = qpc_now_seconds() - t_prog0;
             report.rss_peak_mib = query_peak_rss_mib(&report.rss_peak_bytes);
-            const std::string path = args.out_dir + "\\mini.json";
+            const std::string path = args.out_dir + TAT_SEP "mini.json";
             if (!std::filesystem::exists(path)) {
                 write_file_atomic_no_overwrite(path, build_mini_json(args, effective_probe_end, attn_layers, report));
             }
@@ -5324,11 +5351,11 @@ int main(int argc, char ** argv) {
         if (args.model_path.empty() || args.tokens_path.empty() || args.out_dir.empty() || !args.has_ctx) {
             throw std::runtime_error("required flags: --model, --tokens, --ctx, --out (plus --prefix/--probe-end or --pos-test)");
         }
-        if (args.device != "CPU" && args.device != "ROCm0") {
-            throw std::runtime_error("--device must be strictly 'CPU' or 'ROCm0', got: " + args.device);
+        if (args.device != "CPU" && !is_gpu_device(args.device)) {
+            throw std::runtime_error("--device must be strictly 'CPU', 'ROCm0' or 'CUDA0', got: " + args.device);
         }
         if (!args.has_ngl) {
-            args.ngl = (args.device == "ROCm0") ? 99 : 0;
+            args.ngl = is_gpu_device(args.device) ? 99 : 0;
         }
         if (args.device == "CPU" && args.ngl != 0) {
             throw std::runtime_error("--device CPU requires --ngl 0 (got --ngl " + std::to_string(args.ngl) + ")");
@@ -5559,7 +5586,7 @@ int main(int argc, char ** argv) {
                     }
                     if (!args.shelf_ssd_path.empty() || args.has_shelf_keep || args.has_shelf_max_write) {
                         throw std::runtime_error(
-                            "--session-load opens <dir>\\pages.bin read-only; do not pass --shelf-ssd-path/--shelf-keep/--shelf-max-write-gib");
+                            "--session-load opens <dir>" TAT_SEP "pages.bin read-only; do not pass --shelf-ssd-path/--shelf-keep/--shelf-max-write-gib");
                     }
                     if (args.read_fetch_mode != x15_mini::PoolReadFetchMode::kNone) {
                         throw std::runtime_error("--session-load skips prefill and cannot be combined with --read-fetch text");
@@ -5927,7 +5954,7 @@ int main(int argc, char ** argv) {
         out_dir_created = true;
 
         LlamaBackendGuard backend_guard;
-        if (!verify_runtime_dlls(args.dll_dir, args.manifest, args.out_dir + "\\dll-hashes.txt", report.dll_info)) {
+        if (!verify_runtime_dlls(args.dll_dir, args.manifest, args.device, args.out_dir + TAT_SEP "dll-hashes.txt", report.dll_info)) {
             throw std::runtime_error("runtime DLL verification failed; model load skipped");
         }
         if (is_session_load) {
@@ -6157,8 +6184,8 @@ int main(int argc, char ** argv) {
             throw std::runtime_error(err);
         }
         // Stage 3 Fix #5: verify discovered persistent KV buffers reside on the requested backend device
-        if (args.device == "ROCm0" && (args.ngl >= n_layer || args.ngl < 0)) {
-            cb_state.tensors.set_expected_device("ROCm0", /*require_non_host=*/true);
+        if (is_gpu_device(args.device) && (args.ngl >= n_layer || args.ngl < 0)) {
+            cb_state.tensors.set_expected_device(args.device, /*require_non_host=*/true);
         } else if (args.device == "CPU") {
             cb_state.tensors.set_expected_device("CPU", /*require_non_host=*/false);
         }
@@ -7035,7 +7062,7 @@ int main(int argc, char ** argv) {
                 rf_seen_scratch.assign(static_cast<size_t>(max_pool_pages), static_cast<uint8_t>(0));
                 s3_read_loads_u16.reserve(static_cast<size_t>((args.prefix + args.batch - 1u) / args.batch));
                 if (args.dump_residency) {
-                    rf_res_writer.open(args.out_dir + "\\" + rf_res_filename);
+                    rf_res_writer.open(args.out_dir + TAT_SEP + rf_res_filename);
                 }
             }
 
@@ -7245,7 +7272,7 @@ int main(int argc, char ** argv) {
                 }
                 const std::string rl_name = "read_loads.u16";
                 write_bytes_atomic_no_overwrite(
-                    args.out_dir + "\\" + rl_name,
+                    args.out_dir + TAT_SEP + rl_name,
                     s3_read_loads_u16.empty() ? nullptr : s3_read_loads_u16.data(),
                     s3_read_loads_u16.size() * sizeof(uint16_t));
                 report.s3_read_fetch_ran = true;
@@ -7845,7 +7872,7 @@ int main(int argc, char ** argv) {
                 AtomicStreamFileWriter res_writer;
                 const std::string res_filename = "residency.u16";
                 if (args.dump_residency) {
-                    res_writer.open(args.out_dir + "\\" + res_filename);
+                    res_writer.open(args.out_dir + TAT_SEP + res_filename);
                 }
                 std::vector<std::unique_ptr<AtomicStreamFileWriter>> q_writers;
                 std::vector<std::string> q_filenames;
@@ -7855,7 +7882,7 @@ int main(int argc, char ** argv) {
                     for (uint32_t L = 0u; L < n_layers_u32; L++) {
                         q_filenames[L] = "q_l" + std::to_string(attn_layers[L]) + ".f32";
                         auto w = std::make_unique<AtomicStreamFileWriter>();
-                        w->open(args.out_dir + "\\" + q_filenames[L]);
+                        w->open(args.out_dir + TAT_SEP + q_filenames[L]);
                         q_writers.push_back(std::move(w));
                     }
                 }
@@ -8209,7 +8236,7 @@ int main(int argc, char ** argv) {
                 {
                     const std::string fl_name = "fetch_loads.u16";
                     write_bytes_atomic_no_overwrite(
-                        args.out_dir + "\\" + fl_name,
+                        args.out_dir + TAT_SEP + fl_name,
                         s3_fetch_loads_u16.empty() ? nullptr : s3_fetch_loads_u16.data(),
                         s3_fetch_loads_u16.size() * sizeof(uint16_t));
                     report.s3_fetch_loads_file = fl_name;
@@ -8223,7 +8250,7 @@ int main(int argc, char ** argv) {
                     }
                     const std::string ms_name = "fetch_ms.f32";
                     write_bytes_atomic_no_overwrite(
-                        args.out_dir + "\\" + ms_name,
+                        args.out_dir + TAT_SEP + ms_name,
                         s3_fetch_ms_f32.empty() ? nullptr : s3_fetch_ms_f32.data(),
                         s3_fetch_ms_f32.size() * sizeof(float));
                     report.s3_fetch_ms_file = ms_name;
@@ -8240,7 +8267,7 @@ int main(int argc, char ** argv) {
                 if (probe_use_attn) {
                     const std::string st_name = "search_top.u16";
                     write_bytes_atomic_no_overwrite(
-                        args.out_dir + "\\" + st_name,
+                        args.out_dir + TAT_SEP + st_name,
                         s3_search_top_u16.empty() ? nullptr : s3_search_top_u16.data(),
                         s3_search_top_u16.size() * sizeof(uint16_t));
                     report.s3_search_top_file = st_name;
@@ -8276,7 +8303,7 @@ int main(int argc, char ** argv) {
                 const std::string target_tok_sha =
                     sha256_bytes(target_ptr, n_targets * sizeof(llama_token));
                 const std::string nll_filename = "keep-" + std::to_string(effective_probe_end) + ".nll.json";
-                const std::string nll_path = args.out_dir + "\\" + nll_filename;
+                const std::string nll_path = args.out_dir + TAT_SEP + nll_filename;
 
                 std::ostringstream njs;
                 njs << "{"
@@ -8358,7 +8385,7 @@ int main(int argc, char ** argv) {
                 report.stage4_ran = true;
                 report.s4_total_questions = ask_questions.size();
 
-                const std::string ask_subdir = args.out_dir + "\\ask";
+                const std::string ask_subdir = args.out_dir + TAT_SEP "ask";
                 std::filesystem::create_directories(ask_subdir);
 
                 x15_mini::AskSessionReport ask_rep;
@@ -8409,7 +8436,7 @@ int main(int argc, char ** argv) {
                         throw std::runtime_error(jerr);
                     }
                     const std::string ask_json_name = "ask.json";
-                    write_file_atomic_no_overwrite(args.out_dir + "\\" + ask_json_name, ask_js);
+                    write_file_atomic_no_overwrite(args.out_dir + TAT_SEP + ask_json_name, ask_js);
                     report.s4_ask_json_file = ask_json_name;
                     report.s4_ask_json_sha256 = sha256_bytes(ask_js.data(), ask_js.size());
                     report.s4_completed_questions = ask_rep.questions.size();
@@ -8585,9 +8612,9 @@ int main(int argc, char ** argv) {
                     std::vector<float> q_ms_f32;
                     q_ms_f32.reserve(q.max_decode_tokens() * 5u);
                     AtomicStreamFileWriter q_res_writer;
-                    const std::string q_res_rel = "ask\\" + q.id + ".residency.u16";
+                    const std::string q_res_rel = "ask" TAT_SEP + q.id + ".residency.u16";
                     if (args.dump_residency) {
-                        q_res_writer.open(args.out_dir + "\\" + q_res_rel);
+                        q_res_writer.open(args.out_dir + TAT_SEP + q_res_rel);
                     }
 
                     // Step 0b: For `pos_squeeze = 0` questions, reset pool & index to Δ=0 BEFORE preload;
@@ -9252,8 +9279,8 @@ int main(int argc, char ** argv) {
                             std::ofstream mtp_trace;
                             double mtp_clock[6] = {};
                             if (q_use_mtp && args.mtp_trace) {
-                                std::filesystem::create_directories(args.out_dir + "\\ask");
-                                mtp_trace.open(args.out_dir + "\\ask\\" + q.id + ".mtp.tsv", std::ios::binary);
+                                std::filesystem::create_directories(args.out_dir + TAT_SEP "ask");
+                                mtp_trace.open(args.out_dir + TAT_SEP "ask" TAT_SEP + q.id + ".mtp.tsv", std::ios::binary);
                                 if (!mtp_trace) {
                                     throw std::runtime_error("cannot create the draft trace of question '" + q.id + "'");
                                 }
@@ -9626,8 +9653,8 @@ int main(int argc, char ** argv) {
                                 throw std::runtime_error(
                                     "Stage 4 question '" + q.id + "' build_gen_json failed: " + err);
                             }
-                            const std::string gen_json_rel = "ask\\" + q.id + ".gen.json";
-                            write_file_atomic_no_overwrite(args.out_dir + "\\" + gen_json_rel, gen_json_str);
+                            const std::string gen_json_rel = "ask" TAT_SEP + q.id + ".gen.json";
+                            write_file_atomic_no_overwrite(args.out_dir + TAT_SEP + gen_json_rel, gen_json_str);
 
                             qr.has_gen_output = true;
                             qr.n_generated = gout.token_ids.size();
@@ -9744,9 +9771,9 @@ int main(int argc, char ** argv) {
                     qr.loads_mean = q_loads_u16.empty()
                         ? 0.0
                         : (static_cast<double>(q_loads_sum) / static_cast<double>(q_loads_u16.size()));
-                    const std::string q_loads_rel = "ask\\" + q.id + ".loads.u16";
+                    const std::string q_loads_rel = "ask" TAT_SEP + q.id + ".loads.u16";
                     write_bytes_atomic_no_overwrite(
-                        args.out_dir + "\\" + q_loads_rel,
+                        args.out_dir + TAT_SEP + q_loads_rel,
                         q_loads_u16.empty() ? nullptr : q_loads_u16.data(),
                         q_loads_u16.size() * sizeof(uint16_t));
                     qr.loads_file = q_loads_rel;
@@ -9754,9 +9781,9 @@ int main(int argc, char ** argv) {
                         q_loads_u16.empty() ? nullptr : q_loads_u16.data(),
                         q_loads_u16.size() * sizeof(uint16_t));
 
-                    const std::string q_ms_rel = "ask\\" + q.id + ".ms.f32";
+                    const std::string q_ms_rel = "ask" TAT_SEP + q.id + ".ms.f32";
                     write_bytes_atomic_no_overwrite(
-                        args.out_dir + "\\" + q_ms_rel,
+                        args.out_dir + TAT_SEP + q_ms_rel,
                         q_ms_f32.empty() ? nullptr : q_ms_f32.data(),
                         q_ms_f32.size() * sizeof(float));
                     qr.ms_file = q_ms_rel;
@@ -10293,7 +10320,7 @@ int main(int argc, char ** argv) {
 
                     // Write `<out>\fetch_loads.u16` and optional `--dump-visible` atomically
                     const std::string loads_filename = "fetch_loads.u16";
-                    const std::string loads_path = args.out_dir + "\\" + loads_filename;
+                    const std::string loads_path = args.out_dir + TAT_SEP + loads_filename;
                     write_bytes_atomic_no_overwrite(
                         loads_path,
                         s2_fetch_loads_u16.empty() ? nullptr : s2_fetch_loads_u16.data(),
@@ -10345,7 +10372,7 @@ int main(int argc, char ** argv) {
                     sha256_bytes(target_ptr, n_targets * sizeof(llama_token));
 
                 const std::string nll_filename = "keep-" + std::to_string(effective_probe_end) + ".nll.json";
-                const std::string nll_path = args.out_dir + "\\" + nll_filename;
+                const std::string nll_path = args.out_dir + TAT_SEP + nll_filename;
 
                 // Emit all fields plus the `nll_values` alias
                 std::ostringstream njs;

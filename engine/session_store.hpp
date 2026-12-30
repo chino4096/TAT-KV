@@ -27,8 +27,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
-#include <bcrypt.h>
+#include "platform.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -680,7 +679,7 @@ inline bool json_get_nullable_str(
 
 inline std::string normalize_dir_path_strip_trailing(const std::string & raw) {
     std::string s = raw;
-    while (s.size() > 1u && (s.back() == '\\' || s.back() == '/')) {
+    while (s.size() > 1u && (s.back() == TAT_SEP[0] || s.back() == '/')) {
         if (s.size() == 3u && s[1] == ':') break;  // preserve drive root "C:\"
         s.pop_back();
     }
@@ -708,11 +707,15 @@ inline std::string normalize_path_win32_key(const std::string & p) {
     }
     ap = ap.lexically_normal();
     std::string s = ap.string();
+#ifdef _WIN32
     for (char & c : s) {
         if (c == '/') c = '\\';
     }
     s = normalize_dir_path_strip_trailing(s);
     return detail::ascii_lower(s);
+#else
+    return normalize_dir_path_strip_trailing(s);  // upper and lower case are different names here
+#endif
 }
 
 inline bool paths_equal_win32(const std::string & a, const std::string & b) {

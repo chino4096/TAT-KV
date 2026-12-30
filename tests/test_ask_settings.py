@@ -251,6 +251,15 @@ def main() -> int:
         check('ask then uses it for this session', sizes(ask('head', faster)[2] or []) == ('208', '21504', '512', '1', '4'))
         check('and the old batch for the older ones', sizes(ask('head', fresh)[2] or [])[2] == '128' and sizes(ask('head', old)[2] or [])[2] == '128')
 
+        # folders with more libraries: full paths, and a message for one that is not there
+        good, wrong = t / 'more.json', t / 'wrong.json'
+        kept = json.loads(Path(configs['no_head']).read_text('utf-8-sig'))
+        good.write_text(json.dumps(kept | dict(extra_path=['old'])), 'utf-8')
+        wrong.write_text(json.dumps(kept | dict(extra_path=['old', '~/nowhere'])), 'utf-8')
+        check('extra_path counts from the folder of the file', cli.load_config(str(good))['extra_path'] == [str((t / 'old').resolve())])
+        error, _, a = run('--config', wrong, 'read', t / 'text.txt', t / 'never')
+        check('a folder of extra_path that does not exist stops the program', a is None and 'extra_path' in (error or '') and 'nowhere' in error)
+
         # both programs that load llama.cpp find its libraries and get the switches
         seen = {}
         real, E.subprocess = E.subprocess, SimpleNamespace(DEVNULL=None, run=lambda command, **more: seen.update(more) or SimpleNamespace(returncode=0, stdout=b'[1, 2]', stderr=b''))
@@ -259,8 +268,8 @@ def main() -> int:
         finally:
             E.subprocess = real
         env = seen.get('env') or {}
-        check('the tokenizer gets the folders of the libraries first in PATH, and the switches', ids == [1, 2] and env.get('LLAMA_X') == '1'
-              and env.get('PATH', '').split(os.pathsep)[:2] == [str(t), 'x/rocm/bin'])
+        check('the tokenizer gets the folders of the libraries first where the system looks for them, and the switches', ids == [1, 2] and env.get('LLAMA_X') == '1'
+              and env.get('PATH' if os.name == 'nt' else 'LD_LIBRARY_PATH', '').split(os.pathsep)[:2] == [str(t), 'x/rocm/bin'])
     print('FAILED: %d' % len(failed) if failed else 'all passed')
     return 1 if failed else 0
 

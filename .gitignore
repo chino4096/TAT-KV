@@ -12,6 +12,7 @@ minutes-cache/
 
 # build output
 *.exe
+engine/mini_engine
 *.obj
 *.lib
 *.exp

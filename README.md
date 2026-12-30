@@ -2,7 +2,7 @@
 
 **Paged KV cache on top of llama.cpp: 1M-token contexts with a 27B hybrid model on a 16 GB consumer GPU.**
 
-![License: MIT](https://img.shields.io/badge/license-MIT-257de0) ![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-666666) ![Measured on: RX 9070 XT 16 GB](https://img.shields.io/badge/measured%20on-RX%209070%20XT%2016%20GB-f47230) ![Status: v0.2 research release](https://img.shields.io/badge/status-v0.2%20research%20release-666666)
+![License: MIT](https://img.shields.io/badge/license-MIT-257de0) ![Platform: Windows 11, Linux](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux-666666) ![Measured on: RX 9070 XT 16 GB](https://img.shields.io/badge/measured%20on-RX%209070%20XT%2016%20GB-f47230) ![Status: v0.2.1 research release](https://img.shields.io/badge/status-v0.2.1%20research%20release-666666)
 
 The context is prefilled once through a fixed-size KV cache in VRAM. Older KV pages move to RAM and the SSD, while the model's recurrent layers carry state over the whole context. For each question, BM25 finds the best matching windows (192 tokens each, overlapping). The KV of the 64 best, together about 7,400 tokens, is copied back into VRAM; since v0.2, the text of the 8 best (about 1,000 tokens) is also read again before the question. The long context itself is never prefilled again.
 
@@ -15,7 +15,7 @@ The context is prefilled once through a fixed-size KV cache in VRAM. Older KV pa
 - **Plain RAG gives as many correct answers on these questions, without the prefill: 91% (181/198)**, with the text of the 8 best BM25 windows (about 1,000 tokens, median 0.8 s until the first token, without the search). On explanations with several facts, plain RAG was better. See [When to use this, and when plain RAG](#when-to-use-this-and-when-plain-rag)
 <!-- headline:end -->
 - **No training, no fine-tuning, no change to the GGUF.** Ternary-Bonsai-2.5-27B: about 2 bits per weight (7 GiB), 16 attention layers and 48 recurrent layers
-- **One PC:** Radeon RX 9070 XT 16 GB, Ryzen 7 7800X3D, 32 GB RAM, one NVMe SSD, Windows 11
+- **One PC:** Radeon RX 9070 XT 16 GB, Ryzen 7 7800X3D, 32 GB RAM, one NVMe SSD, Windows 11. Linux with an NVIDIA card works since v0.2.1, but that was [checked only once](#linux-and-nvidia-since-v021), with a short text on an L4
 
 This is **not** full attention over 1M tokens, and it is **not** O(1) overall. VRAM is O(1); RAM + SSD and prefill time are O(T). Compared with plain RAG with a suitable prompt, no advantage in accuracy was found. On short questions, plain RAG with 8 windows also writes its first token sooner than the defaults of v0.2. See [Limitations](#limitations) and [When to use this, and when plain RAG](#when-to-use-this-and-when-plain-rag).
 
@@ -206,6 +206,22 @@ Do short, unrelated tasks still work with the session of 1,048,576 tokens open? 
 
 With the Plus tests, TAT-KV solved 138 of the 164 tasks with relaxed and 138 with strict drafting, `llama-server` 142 (two-sided sign tests: p = 0.54 and 0.45). With the original tests it was 145, 144 and 150 (p = 0.30 and 0.18). No difference could be shown, but a loss of several points is not excluded either: with the Plus tests, the difference from `llama-server` was -2.4 points with relaxed (95% CI -8.7 to +3.6) and -2.4 with strict drafting (-7.8 to +2.6). The speeds are not comparable: TAT-KV drafted 4 tokens per batch, also by copying from the prompt or the answer so far (Q4_0 KV), the server drafted 2 with the NextN head alone (F16 KV). Questions about the code of a repository were not tested.
 
+### Linux and NVIDIA (since v0.2.1)
+
+The engine and the front end also run on Linux, and there with the CUDA package of the same llama.cpp release. This was checked in one run on a rented machine with an NVIDIA L4 (24 GB, driver 580.82.07, Ubuntu 24.04.5 LTS, g++ 13.3.0, CUDA 12.4 package). A made-up English text was prefilled, saved, and reopened twice for the same three questions.
+
+<!-- nvidia:start -->
+| One run on an NVIDIA L4 (24 GB), text of 8,128 tokens | Prefill | `ask --draft 0` | `ask`, defaults |
+|---|---:|---:|---:|
+| Right answers | – | 3 of 3 | 3 of 3 |
+| Time in the engine | 14.3 s (570 tok/s) | 1.4–1.5 s per question | 1.4–1.7 s per question |
+| Whole time, asked without a pause | – | 1.5–2.4 s per question | 1.7–2.3 s per question |
+| Peak VRAM (whole card) | 7.1 GiB | 7.2 GiB | 8.1 GiB |
+| Reopened session identical to the saved one | – | yes | yes |
+<!-- nvidia:end -->
+
+This shows that the program works there, and nothing more. The answers have only 3 to 8 tokens, so they say little about speed, and three questions say nothing about accuracy. The whole time also includes the search and, from the second question on, the rollback of the state after the answer before. The session was a small one: 80 page slots and a window of 8 pages, so that 39 of the 127 pages had to leave the VRAM. No longer text was tried. Not tried at all: cards with 16 GB, other generations of NVIDIA cards, NVIDIA on Windows, and Radeon on Linux. All other numbers in this file come from the PC with the Radeon.
+
 ### Compared with plain RAG
 
 The simpler alternative: find the windows with the same BM25 search, and let `llama-server` (release package) read only their text, from an empty cache. Same model file, questions and scoring. No session and no prefill of the whole context are needed. "TAT-KV" in the notes means the primary result: two-shot prompt, settings of v0.1.
@@ -314,17 +330,17 @@ At 126,976 tokens the VRAM slots still hold roughly the last quarter of the cont
 - **Distances are distorted beyond 262,144 tokens.** Far passages keep their order, but the compression shrinks the distances between them. Questions about order or distance were not tested.
 - **One domain, one language, one model.** Japanese parliamentary transcripts and [Ternary-Bonsai-2.5-27B-Uncensored-Heretic](https://huggingface.co/OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF) (PQ2_0), a community derivative. The [original](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) has the same architecture and was not measured.
 - **79 of the 198 far questions were new at 1,048,576 tokens.** The other 119 had already been scored at 524,288 tokens.
-- **One PC.** Everything was measured on one Radeon RX 9070 XT with Windows 11. Other cards, drivers and systems were not tried.
+- **One PC.** Everything was measured on one Radeon RX 9070 XT with Windows 11. From other hardware there is only [one short check on an NVIDIA L4](#linux-and-nvidia-since-v021).
 - **Most numbers come from the development version.** It answered prepared lists of questions, and mostly ran on our own build of llama.cpp ([builds](#evaluation)). The published source is the same engine plus the interactive query loop, code paths for AVX2 and English comments. It was checked with the questions and topics of the third [speed test](#speed-tests-since-v02).
 
 ## Quickstart
 
 **Requirements**
 
-- Windows 11, a CPU with AVX2 (the measured one also has AVX-512, which the engine uses when it is there), 32 GB RAM
-- a Radeon GPU with 16 GB that is supported by the HIP backend of llama.cpp (measured: RX 9070 XT, gfx1201)
+- Windows 11 with a Radeon that the HIP backend of llama.cpp supports (measured: RX 9070 XT, gfx1201), or Linux on x86-64 with an NVIDIA card (checked once: L4 with 24 GB; the cards that the packages support are listed [below](#linux-with-an-nvidia-card)). Other combinations were not tried
+- 16 GB of VRAM, 32 GB of RAM, and a CPU with AVX2 (the measured one also has AVX-512, which the engine uses when it is there)
 - free SSD space: 21 GiB for a session of 524,288 tokens or 30 GiB for one of 1,048,576 tokens (in both cases 10 GiB of it stays free), and 9 GB for the model and llama.cpp
-- Python 3.11 or newer with `numpy`, and Visual Studio 2022 Build Tools (C++)
+- Python 3.11 or newer with `numpy`, and Visual Studio 2022 Build Tools (C++), or g++ on Linux
 
 **1. llama.cpp and model**
 
@@ -379,7 +395,52 @@ python -m tatkv ask sessions\minutes
 
 **4. Optional: the faster llama.cpp.** The patch in [`llama.cpp-patch/`](llama.cpp-patch/) is made for this release and for RDNA 4 (gfx1201). The README in that folder describes the build, which needs ROCm 7.1, and the settings in `config.json` (`library_dir`, `manifest`, `extra_path`, `environment`). Sessions saved with the release package can be opened with `--other-libraries`: the KV on the SSD stays the same, but the two builds round differently, so answers can differ in rare cases. The prefill of a text of 45,056 tokens ran at 802 tok/s with the patched build and its switches, at 746 tok/s with the release package, and at 747 tok/s with our own build, which was compiled on the same PC as the patched one. Longer texts were not prefilled with the patch.
 
-## Changes since v0.1
+### Linux with an NVIDIA card
+
+[Checked once](#linux-and-nvidia-since-v021), on an L4 with the package for CUDA 12.4. The steps are those above, with these differences:
+
+- **llama.cpp:** from the same release, unpack `llama-prism-b12220-41c86f7-bin-linux-cuda-<version>-x64.tar.gz` so that `~/llama/bin/libllama.so` exists, and the source code so that `~/llama/src/include/llama.h` exists. Which version fits:
+
+| Package | Driver | Compute capability of the card |
+|---|---|---|
+| CUDA 12.4 | 550.54.15 or newer | 7.5, 8.6 or 8.9 (for example T4, RTX 30, RTX 40, L4) |
+| CUDA 12.8 | 570.124.06 or newer | these, or 12.0 (RTX 50) |
+| CUDA 13.3 | 580.65.06 or newer | these, or 8.0, 9.0 or 12.1 (for example A100, H100) |
+
+- **The CUDA libraries** `libcudart`, `libcublas` and `libcublasLt` are not in the package. They come with the CUDA toolkit of the same version, or with NVIDIA's Python packages (for CUDA 12.4: `nvidia-cuda-runtime-cu12==12.4.127` and `nvidia-cublas-cu12==12.4.5.8`). The system does not look into Python packages by itself: add both `nvidia/cuda_runtime/lib` and `nvidia/cublas/lib` in `site-packages` to `extra_path` in `config.json` (below). The packages for CUDA 13 put both libraries into one folder, `nvidia/cu13/lib`. Do the same with the folder of a toolkit that it does not find.
+- **Build**, in the folder of this repository:
+
+```sh
+python3 tools/prepare_library.py ~/llama/bin ~/llama/dev
+LLAMA_SOURCE=~/llama/src LLAMA_LIB=~/llama/bin sh engine/build.sh
+cp config.example.json config.json
+```
+
+- **`config.json`:** set `engine` to `engine/mini_engine` and `device` to `CUDA0`, and write full paths for `model`, `library_dir`, `manifest` and `extra_path` (`~` is not expanded there).
+- **Run** `python3 -m tatkv read ...` and `python3 -m tatkv ask ...` as above. The sessions have to be on a local disk: the engine reads and writes them past the file cache (`O_DIRECT`) and stops with a message if the file system does not allow that. The `overlay` file system of the container in the check allows it.
+- The patch of this repository is for Radeon cards. On NVIDIA, `ask` runs with the release package, as in the check.
+
+A short first test takes a few minutes instead of the long prefill; it also works on Windows. `python3 examples/make_short_text.py log.txt` writes the text of the check. This line, added right after the first `{` in `config.json`, allows such a short text (remove it afterwards):
+
+```json
+"geometry": {"pool_pages": 80, "window_pages": 8, "scaffold_pages": 8, "ctx": 9728, "batch": 128, "chunk": 2048},
+```
+
+```sh
+python3 -m tatkv read log.txt sessions/log --language en
+python3 -m tatkv ask sessions/log -q "What is the new code word for the lamp room?"
+```
+
+The answer should be "amber kettle".
+
+## Changes
+
+### v0.2.1
+
+- **Linux and NVIDIA:** the engine and the front end also run on Linux, and there with the CUDA package of llama.cpp ([one short check](#linux-and-nvidia-since-v021)).
+- On Windows, the engine still computes the same: with the release package, 222 of the 222 short answers and 24 of the 24 long texts of the [check of v0.2](#speed-tests-since-v02) came out identical, at 65.0 tok/s (v0.2: 64.8).
+
+### v0.2
 
 - **`ask` has new defaults:** 208 instead of 512 page slots in VRAM (`--pool-pages 512` for the old value), 4 tokens drafted per batch (`--draft 0` for none) with relaxed acceptance, which can change the answer (`--accept 0` for strict drafting), and the text of the 8 best windows before the question (`--as-text 0` for none).
 - **An optional patch for llama.cpp** for more speed on RDNA 4.
@@ -402,7 +463,7 @@ This scores every short free answer again from its text, recomputes the headline
 
 ## Related work
 
-VRAM/RAM/SSD tiers for the KV cache, selective page recall and sessions on disk all existed before this project. TAT-KV is an independent implementation for Windows and Radeon, with measurements.
+VRAM/RAM/SSD tiers for the KV cache, selective page recall and sessions on disk all existed before this project. TAT-KV is an independent implementation, made and measured on Windows with a Radeon card.
 
 | Project | Relation |
 |---|---|
@@ -427,7 +488,7 @@ VRAM/RAM/SSD tiers for the KV cache, selective page recall and sessions on disk 
 | `engine/` | C++ engine: page pool, eviction, SSD store, sessions, RoPE distance compression, drafting, query loop |
 | `tatkv/` | Python front end: `read`, `ask`, BM25 retrieval |
 | `llama.cpp-patch/` | optional patch for llama.cpp, with build steps |
-| `tools/`, `examples/`, `tests/` | import libraries for the build, the example text, tests for the RoPE distance compression, for the settings of `ask` and for `verify.py` |
+| `tools/`, `examples/`, `tests/` | import libraries for the build, the example text, a short text for a first test, tests for the RoPE distance compression, for the file functions on both systems, for the settings of `ask` and for `verify.py` |
 | `receipts/` | raw records, questions, scoring, `verify.py` |
 | `docs/` | charts and the program that draws them |
 

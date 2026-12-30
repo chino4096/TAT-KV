@@ -68,6 +68,9 @@ def load_config(path: Optional[str]) -> dict:
         if not Path(c[key]).exists():
             fail('"%s" in %s does not exist: %s' % (key, file, c[key]))
     c['extra_path'] = [str((file.parent / x).resolve()) for x in c.get('extra_path', [])]
+    for x in c['extra_path']:
+        if not Path(x).is_dir():
+            fail('a folder of "extra_path" in %s does not exist: %s' % (file, x))
     c.setdefault('device', 'ROCm0')
     c.setdefault('gpu_layers', 99)
     c.setdefault('language', 'ja')
@@ -272,7 +275,7 @@ def command_read(args: argparse.Namespace, config: dict) -> int:
         if code:
             fail(engine.failure())
     info = dict(title=source.stem, source=source.name, tokens=prefix, text_tokens=len(ids), created=time.strftime('%Y-%m-%d %H:%M:%S'),
-                language=language, geometry=g, version='0.2')
+                language=language, geometry=g, version='0.2.1')
     (folder / 'book.json').write_text(json.dumps(info, ensure_ascii=False, indent=1), 'utf-8')
     tokens.unlink()
     print('%s: %.0f s' % (say['read'], time.time() - start))

@@ -2479,7 +2479,7 @@ inline bool run_ask_stage_self_tests(std::string & err) {
         qr.answer_top1 = {1, 1};
         qr.loads_total = 12u;
         qr.loads_mean = 2.0;
-        qr.loads_file = "ask\\F02__TA.loads.u16";
+        qr.loads_file = "ask" TAT_SEP "F02__TA.loads.u16";
         qr.loads_sha256 = std::string(64u, '6');
         qr.residency_layers = 16u;
         qr.residency_slots = 8u;
@@ -2647,9 +2647,9 @@ inline bool run_ask_stage_self_tests(std::string & err) {
         qr.answer_mean_nll = 0.15;
         qr.answer_nll_sha256 = std::string(64u, '5');
         qr.answer_top1 = {1, 1};
-        qr.loads_file = "ask\\F02__Q.loads.u16";
+        qr.loads_file = "ask" TAT_SEP "F02__Q.loads.u16";
         qr.loads_sha256 = std::string(64u, '6');
-        qr.ms_file = "ask\\F02__Q.ms.f32";
+        qr.ms_file = "ask" TAT_SEP "F02__Q.ms.f32";
         qr.ms_sha256 = std::string(64u, '7');
         qr.residency_layers = 16u;
         qr.residency_slots = 8u;
@@ -2659,7 +2659,7 @@ inline bool run_ask_stage_self_tests(std::string & err) {
 
         std::string js;
         if (!build_ask_json(rep, js, err) ||
-            js.find("\"ms_file\":\"ask\\\\F02__Q.ms.f32\"") == std::string::npos ||
+            js.find("\"ms_file\":\"ask" TAT_JSON_SEP "F02__Q.ms.f32\"") == std::string::npos ||
             js.find("\"ms_shape\":[5,5]") == std::string::npos ||
             js.find("\"audit\":") == std::string::npos) {
             err = "stage4 selftest 9G: build_ask_json missing ms_file/ms_shape/seconds.audit: " + err;
@@ -2865,7 +2865,8 @@ inline bool run_ask_stage_self_tests(std::string & err) {
         base_banned.add(0u);
         base_banned.add(1u);
 
-        // Build real FastPageSearch with aligned K-means on pages 3, 5, 7
+        // Build real FastPageSearch with aligned K-means on pages 3, 5, 7 (only where the CPU can run it)
+        const bool with_attn = fps::FastPageSearch::cpu_supports_avx512_vnni();
         fps::FastPageSearch fsearch;
         fps::Config fcfg;
         fcfg.n_layers = 2;
@@ -2875,12 +2876,12 @@ inline bool run_ask_stage_self_tests(std::string & err) {
         fcfg.scale = 1.0f / 16.0f;
         fcfg.max_pages = 16;
         fcfg.n_threads = 1;
-        if (!fsearch.init(fcfg, err)) {
+        if (with_attn && !fsearch.init(fcfg, err)) {
             err = "stage4 selftest 9J: FastPageSearch::init failed: " + err;
             return false;
         }
         std::vector<float> km(static_cast<size_t>(2 * 256), 0.0f);
-        for (uint32_t p = 0u; p < 12u; p++) {
+        for (uint32_t p = 0u; with_attn && p < 12u; p++) {
             const float val = (p == 3u) ? 4.0f : ((p == 5u) ? 3.0f : ((p == 7u) ? 2.0f : 0.1f));
             std::fill(km.begin(), km.end(), 0.0f);
             for (int kv = 0; kv < 2; kv++) {
@@ -2929,12 +2930,12 @@ inline bool run_ask_stage_self_tests(std::string & err) {
 
         std::vector<int> top_q1(2u * 4u, -1);
         std::vector<int> cnt_q1(2u, 0);
-        if (!fsearch.submit_f32_ptrs(q_vec.data(), 4, rt.attn_exclude_ptrs.data(), err) ||
-            !fsearch.wait(top_q1.data(), cnt_q1.data(), err)) {
+        if (with_attn && (!fsearch.submit_f32_ptrs(q_vec.data(), 4, rt.attn_exclude_ptrs.data(), err) ||
+            !fsearch.wait(top_q1.data(), cnt_q1.data(), err))) {
             err = "stage4 selftest 9J: Q1 FastPageSearch failed: " + err;
             return false;
         }
-        for (int L = 0; L < 2; L++) {
+        for (int L = 0; with_attn && L < 2; L++) {
             bool saw7_attn = false;
             for (int k = 0; k < cnt_q1[static_cast<size_t>(L)]; k++) {
                 const int p = top_q1[static_cast<size_t>(L) * 4u + static_cast<size_t>(k)];
@@ -2972,12 +2973,12 @@ inline bool run_ask_stage_self_tests(std::string & err) {
         }
         std::vector<int> top_q2(2u * 4u, -1);
         std::vector<int> cnt_q2(2u, 0);
-        if (!fsearch.submit_f32_ptrs(q_vec.data(), 4, rt.attn_exclude_ptrs.data(), err) ||
-            !fsearch.wait(top_q2.data(), cnt_q2.data(), err)) {
+        if (with_attn && (!fsearch.submit_f32_ptrs(q_vec.data(), 4, rt.attn_exclude_ptrs.data(), err) ||
+            !fsearch.wait(top_q2.data(), cnt_q2.data(), err))) {
             err = "stage4 selftest 9J: Q2 FastPageSearch failed: " + err;
             return false;
         }
-        for (int L = 0; L < 2; L++) {
+        for (int L = 0; with_attn && L < 2; L++) {
             bool saw3_a = false, saw5_a = false;
             for (int k = 0; k < cnt_q2[static_cast<size_t>(L)]; k++) {
                 const int p = top_q2[static_cast<size_t>(L) * 4u + static_cast<size_t>(k)];

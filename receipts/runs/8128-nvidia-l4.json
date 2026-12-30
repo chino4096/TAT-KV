@@ -1,0 +1,127 @@
+{
+ "what": "The only run on an NVIDIA card: a rented machine with one L4. The engine was built there from the source for Linux, with the CUDA package of the same llama.cpp release. A made-up English text (the log of a harbour, 131 days) was prefilled, saved, and reopened twice for the same three questions: without drafting, and with the defaults of `ask`. vram_peak_mib: memory of the whole card, once per second; nothing else used it. right: the expected words are in the answer.",
+ "created": "2026-12-29 21:54:15 UTC",
+ "machine": {
+  "card": "NVIDIA L4",
+  "vram_mib": 23034,
+  "compute_capability": "8.9",
+  "driver": "580.82.07",
+  "cpu": "Intel Xeon CPU @ 2.20GHz",
+  "threads": 12,
+  "system": "Ubuntu 24.04.5 LTS",
+  "compiler": "g++ 13.3.0",
+  "python": "3.13.18",
+  "llama_cpp_package": "llama-prism-b12220-41c86f7-bin-linux-cuda-12.4-x64.tar.gz",
+  "file_system": "overlay"
+ },
+ "libraries": [
+  {
+   "name": "libllama.so",
+   "bytes": 5400280,
+   "sha256": "91d027a6fe8819725290995bfa884282a72ebe7434ad893d1c03779b8561e199"
+  },
+  {
+   "name": "libggml.so",
+   "bytes": 51040,
+   "sha256": "8643a58bb37af6fb153e2ea98b48efa227855725ee51c05f4ca76b9867956463"
+  },
+  {
+   "name": "libggml-base.so",
+   "bytes": 923792,
+   "sha256": "aba3ae69a23d961a55cc755f5ec2bff01189f22efb1c88c5a0b3f824d5085673"
+  },
+  {
+   "name": "libggml-cuda.so",
+   "bytes": 870157328,
+   "sha256": "ead790b01d6255463ff3789166bc1180f90884ed98f02e485e85b4c61bb4f426"
+  }
+ ],
+ "dll_manifest_sha256": "96fcb8e629799890f99a66a21aba77ab46bffe460289c03d74c382335c827f38",
+ "geometry": {
+  "pool_pages": 80,
+  "window_pages": 8,
+  "scaffold_pages": 8,
+  "ctx": 9728,
+  "batch": 128,
+  "chunk": 2048
+ },
+ "self_tests": {
+  "engine": {
+   "passed": 15,
+   "of": 15
+  },
+  "file_functions": {
+   "passed": 67,
+   "of": 67
+  }
+ },
+ "prefill": {
+  "tokens": 8128,
+  "tokens_sha256": "a56b178fe29749df59dd2296fd3a1c099921b0258f050d7e1bb6fa0fe65a0a7a",
+  "model_sha256": "815a3a626a087821d91b26944e1c6ecd562e243e311f6ccaa8017f0ef00dcabe",
+  "read_seconds": 14.269119127000067,
+  "tokens_per_second": 569.6217073848782,
+  "kv_bytes": 179306496,
+  "pages_sha256": "5b641da9b5ba60b028b226befaba5cd8f491876c55795015b14eef7139cce173",
+  "recurrent_sha256": "aaf8182708ea0b8f3f0016b6e1084d2dd2d93c4ea59f4bfbfda1118893ac2a2e",
+  "evicted_pages": 39,
+  "vram_peak_mib": 7300
+ },
+ "sessions": {
+  "no_drafting": {
+   "draft": 0,
+   "accept": 0,
+   "kv_bytes": 179306496,
+   "pages_sha256": "5b641da9b5ba60b028b226befaba5cd8f491876c55795015b14eef7139cce173",
+   "recurrent_sha256": "aaf8182708ea0b8f3f0016b6e1084d2dd2d93c4ea59f4bfbfda1118893ac2a2e",
+   "reopened_state_checked": true,
+   "states_checked_after_answers": 3,
+   "vram_peak_mib": 7330
+  },
+  "defaults": {
+   "draft": 4,
+   "accept": 0.2,
+   "kv_bytes": 179306496,
+   "pages_sha256": "5b641da9b5ba60b028b226befaba5cd8f491876c55795015b14eef7139cce173",
+   "recurrent_sha256": "aaf8182708ea0b8f3f0016b6e1084d2dd2d93c4ea59f4bfbfda1118893ac2a2e",
+   "reopened_state_checked": true,
+   "states_checked_after_answers": 3,
+   "vram_peak_mib": 8322
+  }
+ },
+ "source": [
+  {
+   "file": "mini.json",
+   "record": "read",
+   "sha256": "0279e4abdc63fdec97343cbf6160ffc9d60cf0630bcfb724bb0521789c544337"
+  },
+  {
+   "file": "mini.json",
+   "record": "no_drafting",
+   "sha256": "83d515b21b6d51b6eb9e9b3c2ea8688b390ac7dc99df111f48e7ef691169d7a8"
+  },
+  {
+   "file": "ask.json",
+   "record": "no_drafting",
+   "sha256": "f0197f54562e0385e92129b61bf47aa365f563dd60782eb833af0ecd38e6b3fd"
+  },
+  {
+   "file": "mini.json",
+   "record": "defaults",
+   "sha256": "b822ca29ec7e18d49ccfe17f1f69af16dc04ee231d96793933765f8888b954a1"
+  },
+  {
+   "file": "ask.json",
+   "record": "defaults",
+   "sha256": "f80edf401738aaa743235cde6ed86d511c05046a15cc169860f6680e340d01e8"
+  }
+ ],
+ "answers": [
+  {"question": "What is the new code word for the lamp room?", "form": "no_drafting", "expected": "amber kettle", "text": "amber kettle", "right": true, "n_prompt": 948, "n_generated": 3, "stop_reason": "eog", "first_word_seconds": 1.374950816999899, "seconds": {"total": 1.455452780000087, "preload": 0.03838762600003065, "search": 0, "copy": 0.03829546800011485, "compute": 1.4150367160004862, "q_read": 0, "sample": 0.0014923019998605014, "audit": 0.028154428999869197}, "whole_seconds": 1.49},
+  {"question": "What name did the dock workers give the brown dog?", "form": "no_drafting", "expected": "biscuit", "text": "Biscuit", "right": true, "n_prompt": 948, "n_generated": 4, "stop_reason": "eog", "first_word_seconds": 1.2432607200003076, "seconds": {"total": 1.350576989000274, "preload": 0.008466807999866433, "search": 0, "copy": 0.008412141000007978, "compute": 1.3397698850001234, "q_read": 0, "sample": 0.001957786000048145, "audit": 0.017955050999944433}, "whole_seconds": 2.25},
+  {"question": "Where does the spare key of the clock tower hang now?", "form": "no_drafting", "expected": "map of fernport", "text": "behind the map of Fernport", "right": true, "n_prompt": 949, "n_generated": 8, "stop_reason": "eog", "first_word_seconds": 1.2442506699997011, "seconds": {"total": 1.4878981069994097, "preload": 0.010770729000114443, "search": 0, "copy": 0.010698398999920755, "compute": 1.4728797620005025, "q_read": 0, "sample": 0.003831112000170833, "audit": 0.02237639600048169}, "whole_seconds": 2.38},
+  {"question": "What is the new code word for the lamp room?", "form": "defaults", "expected": "amber kettle", "text": "amber kettle", "right": true, "n_prompt": 948, "n_generated": 3, "stop_reason": "eog", "first_word_seconds": 1.5889359630004947, "seconds": {"total": 1.6671253280003384, "preload": 0.03633756599992921, "search": 0, "copy": 0.03624686600005589, "compute": 1.5313221090007119, "q_read": 0, "sample": 0.0016144860001077177, "audit": 0.026682632999381894}, "whole_seconds": 1.7},
+  {"question": "What name did the dock workers give the brown dog?", "form": "defaults", "expected": "biscuit", "text": "Biscuit", "right": true, "n_prompt": 948, "n_generated": 4, "stop_reason": "eog", "first_word_seconds": 1.3076216979995934, "seconds": {"total": 1.3764003499993578, "preload": 0.007524514999886378, "search": 0, "copy": 0.007469783000033203, "compute": 1.366003566000245, "q_read": 0, "sample": 0.002016801999843665, "audit": 0.017857439000636077}, "whole_seconds": 2.26},
+  {"question": "Where does the spare key of the clock tower hang now?", "form": "defaults", "expected": "map of fernport", "text": "behind the map of Fernport", "right": true, "n_prompt": 949, "n_generated": 8, "stop_reason": "eog", "first_word_seconds": 1.310288206999985, "seconds": {"total": 1.4192927700000837, "preload": 0.00998228499997822, "search": 0, "copy": 0.009916002999943885, "compute": 1.4044124400002147, "q_read": 0, "sample": 0.003968389999727151, "audit": 0.023059763999981442}, "whole_seconds": 2.31}
+ ]
+}
