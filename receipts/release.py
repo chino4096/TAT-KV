@@ -1,4 +1,4 @@
-"""The published build: `tatkv ask` and an engine built with the steps in README.md, on the questions and topics of the speed tests.
+"""The published build: an engine built with the steps in README.md. The questions of the speed tests went through `tatkv ask`, their long texts did not: they were written without its stop at the first line break.
 
 patched:     llama.cpp built from the source of the release, with the patch in llama.cpp-patch. The long texts were written twice.
 unmodified:  the release package of llama.cpp. The long texts were written once, and those of the second speed test once more with the settings of v0.1.
@@ -106,7 +106,7 @@ def measure(r) -> tuple:
         texts = [r.release_long[i, build, t] for i in r.topics[3] for t in times]
         stuck = {x['question'] for x in texts if x['repeating']}
         speed, right = rate([x for x in texts if x['question'] not in stuck]), [sum(x['right'] for x in xs) for xs in (far, near)]
-        rows.append(row('Check: `tatkv ask`, defaults of v0.2', [{'patched': 'patched', 'unmodified': 'release package'}[build], '%.1f tok/s' % speed, '%d/%d' % (right[0], len(far)), '%d/%d' % (right[1], len(near)),
+        rows.append(row('Check of the published build, defaults of v0.2', [{'patched': 'patched', 'unmodified': 'release package'}[build], '%.1f tok/s' % speed, '%d/%d' % (right[0], len(far)), '%d/%d' % (right[1], len(near)),
                                                               '%.2f s' % statistics.median(x['first_word_seconds'] for x in far + near), '%.2f GiB' % r.builds[build]['vram_peak_gib'], '%d of %d' % (len(stuck), len(r.topics[3]))]))
         same = [x for x in far + near if x['same_prompt']]
         numbers |= {(k if build == 'patched' else 'plain_' + k): v for k, v in dict(

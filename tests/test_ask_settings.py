@@ -23,6 +23,7 @@ SAVED = dict(pool_pages=512, window_pages=64, scaffold_pages=58, ctx=40960, batc
 started = []                    # the arguments of every engine that was started
 asked = []                      # the page list of every question
 prompts = []                    # the tokens of every question
+warned = []                     # what the last run wrote to stderr
 failed = []
 
 
@@ -97,14 +98,17 @@ def run(*arguments: str) -> tuple:
     started.clear()
     asked.clear()
     prompts.clear()
-    out = io.TextIOWrapper(io.BytesIO(), encoding='utf-8')
+    warned.clear()
+    out, err = (io.TextIOWrapper(io.BytesIO(), encoding='utf-8') for _ in range(2))
     error = None
-    with contextlib.redirect_stdout(out):
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
             cli.main([str(a) for a in arguments])
         except SystemExit as e:
             error = str(e)
     out.seek(0)
+    err.seek(0)
+    warned.append(err.read())
     return error, out.read(), started[0] if started else None
 
 
@@ -146,12 +150,26 @@ def main() -> int:
         page = lambda p: text_tokens()[p * 64:(p + 1) * 64].tolist()
         error, _, a = ask('head', old)
         window = lambda k: page(9 * k + 4) + page(9 * k + 5) + page(9 * k + 6)
-        check('the best 8 places stand before the question as text, with empty lines between them', not error and prompts == [[256, 1, 2, 3] + sum([[256] * (k > 0) + window(k) for k in range(8)], []) + [1, 2, 3]])
+        best = sum([[256] * (k > 0) + window(k) for k in range(8)], []) + [1, 2, 3]                 # the best 8 places, with empty lines between them, and the question
+        check('the best 8 places stand before the question as text, and both come twice', not error and prompts == [[256, 1, 2, 3] + best + [256] + best + [1, 2, 3]])
+        error, _, a = ask('head', old, '--text-copies', '1')
+        check('--text-copies 1: only once', not error and prompts == [[256, 1, 2, 3] + best + [1, 2, 3]])
+        for n in ('0', '3'):
+            error, _, a = ask('head', old, '--text-copies', n)
+            check('--text-copies %s is refused' % n, a is None and '--text-copies must be' in (error or ''))
+        room = cli.ASK_ROOM - len([256, 1, 2, 3] + best + [256] + best + [1, 2, 3])
+        error, _, a = ask('head', old, '--max-new', room)
+        check('%d new tokens just fit beside the text' % room, not error and len(prompts) == 1 and not warned[0])
+        error, printed, a = ask('head', old, '--max-new', room + 1)
+        check('one more does not: the question is not asked, and the message names the settings', a is not None and not prompts and not printed and all(x in warned[0] for x in ('--as-text', '--max-new', '--text-copies 1')))
+        error, _, a = ask('head', old, '--max-new', room + 1, '--text-copies', '1')
+        check('and it fits when the text comes once', not error and len(prompts) == 1)
         error, _, a = ask('head', old, '--as-text', '0')
         check('--as-text 0: only the question', not error and prompts == [[1, 2, 3]])
         error, _, a = run('--config', configs['head'], 'ask', old, '-q', 'melon', '--json', '--as-text', '1')
         held = {p for r in asked[0].split(',') for p in range(int(r.split('-')[0]), int(r.split('-')[-1]) + 1)} if asked else {686}
-        check('the text places may lie in the last pages, whose KV needs no fetching', not error and prompts == [[256, 1, 2, 3] + page(684) + page(685) + page(686) + [1, 2, 3]] and max(held) < PAGES - 64)
+        last = page(684) + page(685) + page(686) + [1, 2, 3]
+        check('the text places may lie in the last pages, whose KV needs no fetching', not error and prompts == [[256, 1, 2, 3] + last + [256] + last + [1, 2, 3]] and max(held) < PAGES - 64)
         error, _, a = ask('head', old, '--as-text', '-1')
         check('--as-text -1 is refused', a is None and '--as-text must be' in (error or ''))
 
@@ -262,7 +280,7 @@ def main() -> int:
 
         # both programs that load llama.cpp find its libraries and get the switches
         seen = {}
-        real, E.subprocess = E.subprocess, SimpleNamespace(DEVNULL=None, run=lambda command, **more: seen.update(more) or SimpleNamespace(returncode=0, stdout=b'[1, 2]', stderr=b''))
+        real, E.subprocess = E.subprocess, SimpleNamespace(DEVNULL=None, run=lambda command, **more: seen.update(more, command=command) or SimpleNamespace(returncode=0, stdout=b'[1, 2]', stderr=b''))
         try:
             ids = E.tokenize_file(dict(library_dir=str(t), extra_path=['x/rocm/bin'], environment=dict(LLAMA_X='1'), model='head.gguf'), t / 'text.txt')
         finally:
@@ -270,6 +288,7 @@ def main() -> int:
         env = seen.get('env') or {}
         check('the tokenizer gets the folders of the libraries first where the system looks for them, and the switches', ids == [1, 2] and env.get('LLAMA_X') == '1'
               and env.get('PATH' if os.name == 'nt' else 'LD_LIBRARY_PATH', '').split(os.pathsep)[:2] == [str(t), 'x/rocm/bin'])
+        check('a text with written-out escape sequences or control tokens is read as it is', {'--no-escape', '--no-parse-special'} <= set(seen.get('command', [])))
     print('FAILED: %d' % len(failed) if failed else 'all passed')
     return 1 if failed else 0
 

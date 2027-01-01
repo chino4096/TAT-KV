@@ -34,12 +34,14 @@ ACCEPT = 0.2                    # keep a drafted token when its probability is a
 COMMON = 16384                  # the drafting head may always choose from this many first tokens of the vocabulary (the most common ones), and from those of the text
 LLAMA = 'llama.dll' if os.name == 'nt' else 'libllama.so'
 AS_TEXT = 8                     # the best places are also put before the question as text, not only as cached KV
+COPIES = 2                      # that text and the question stand in the prompt twice: more answers are right, and the first token comes later
 PAGE_BYTES = 16 * 73728         # keys and values of one page, 16 layers
 
 # The chat form of the model (Qwen style), with an empty thinking part. A plain "Question: ... Answer:" ends at once without a word.
 HEAD = '<|im_start|>user\n'
-TAIL = '\n\n{instruction}\n{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'      # after the passages
-CHAT = '\n\n' + HEAD + TAIL[2:]                                                                       # without passages
+QUESTION = '\n\n{instruction}\n{question}'                                      # after the passages
+END = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+CHAT = '\n\n' + HEAD + QUESTION[2:] + END                                       # without passages
 
 SAY = {
     'ja': dict(
@@ -275,7 +277,7 @@ def command_read(args: argparse.Namespace, config: dict) -> int:
         if code:
             fail(engine.failure())
     info = dict(title=source.stem, source=source.name, tokens=prefix, text_tokens=len(ids), created=time.strftime('%Y-%m-%d %H:%M:%S'),
-                language=language, geometry=g, version='0.2.1')
+                language=language, geometry=g, version='0.2.2')
     (folder / 'book.json').write_text(json.dumps(info, ensure_ascii=False, indent=1), 'utf-8')
     tokens.unlink()
     print('%s: %.0f s' % (say['read'], time.time() - start))
@@ -290,7 +292,10 @@ def answer(engine: Engine, book: Book, config: dict, say: Dict, name: str, quest
     show = (lambda s: None) if args.json else (lambda s: print(s, end='', flush=True))
     fill = dict(instruction=say['prompt'], question=question.replace('<|', '< |'))      # a question cannot end the user's turn
     if again:
-        prompt = book.blank + engine.tokenize(HEAD) + book.passages(set().union(*again)) + engine.tokenize(TAIL.format(**fill))
+        body = book.passages(set().union(*again)) + engine.tokenize(QUESTION.format(**fill))
+        prompt = book.blank + engine.tokenize(HEAD) + body + (book.blank + body) * (args.text_copies - 1) + engine.tokenize(END)
+        if len(prompt) + args.max_new > ASK_ROOM:
+            raise EngineError('the text of %d windows%s and %d new tokens do not fit into %d tokens: use a smaller --as-text or --max-new%s' % (len(again), *((' (given twice)', args.max_new, ASK_ROOM, ', or --text-copies 1') if args.text_copies > 1 else ('', args.max_new, ASK_ROOM, ''))))
     else:
         prompt = engine.tokenize(CHAT.format(**fill))
     r = engine.ask(name, prompt, pages, args.max_new, show, squeeze=book.prefix > NATIVE)
@@ -307,6 +312,8 @@ def command_ask(args: argparse.Namespace, config: dict) -> int:
         fail('--accept must be from 0 to 1')
     if args.as_text < 0 or args.places < 1:
         fail('--as-text must be 0 or more, and --places 1 or more')
+    if args.text_copies not in (1, 2):
+        fail('--text-copies must be 1 or 2')
     book.geometry = ask_geometry(book.geometry, args.pool_pages)
     check_drafting(args.draft, config['model'])
     other = check_libraries(book.session, config['manifest'], args.other_libraries)
@@ -382,6 +389,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     a.add_argument('--places', type=int, default=64, help='how many windows of the text (3 pages each) are fetched as cached KV, best first (default %(default)s; many more need a larger --pool-pages)')
     a.add_argument('--max-new', type=int, default=64, help='longest answer in tokens')
     a.add_argument('--as-text', type=int, default=AS_TEXT, metavar='N', help='how many of the best windows are also read again as text before the question (default %(default)s, 0 = cached KV only: the first token comes sooner)')
+    a.add_argument('--text-copies', type=int, default=COPIES, metavar='1|2', help='how often this text and the question are put into the prompt: 2 (default) gives more right answers, 1 an earlier first token; always 1 with --as-text 0')
     a.add_argument('--draft', type=int, default=DRAFT, metavar='N', help='tokens drafted ahead in one round, copied from the prompt or made by the NextN (MTP) head of the model (default %(default)s, 0 = no drafting)')
     a.add_argument('--accept', type=float, default=ACCEPT, metavar='R', help='also keep a drafted token when its probability is at least R times that of the best token (default %(default)s; larger is stricter; 0 = only the best token, as without drafting)')
     a.add_argument('--pool-pages', type=int, metavar='N', help='page slots on the GPU while asking (default: %d, or all slots of a session that has fewer)' % ASK_POOL)

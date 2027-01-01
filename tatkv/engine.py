@@ -154,9 +154,9 @@ class Engine:
 
 
 def tokenize_file(config: dict, path: Path) -> List[int]:
-    """Token ids of a UTF-8 text file (llama-tokenize from the same build). Text that looks like a control token stays text."""
+    """Token ids of a UTF-8 text file (llama-tokenize from the same build). Text that looks like a control token or an escape sequence (\\n) stays as it is."""
     tool = Path(config['library_dir']) / ('llama-tokenize.exe' if WINDOWS else 'llama-tokenize')
-    done = subprocess.run([str(tool), '-m', config['model'], '-f', str(path), '--ids', '--no-bos', '--no-parse-special', '--log-disable'],
+    done = subprocess.run([str(tool), '-m', config['model'], '-f', str(path), '--ids', '--no-bos', '--no-escape', '--no-parse-special', '--log-disable'],
                           cwd=tool.parent, env=environment_of(config), stdin=subprocess.DEVNULL, capture_output=True)
     found = re.search(rb'\[([0-9,\s]*)\]', done.stdout)
     if done.returncode or not found:

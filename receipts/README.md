@@ -17,7 +17,7 @@ python receipts/verify.py
    - the answers and the engine reports name the same original files (SHA-256),
 3. recomputes the tables and the notes on memory and time, and compares them with the main README. Exit code 0 means that everything agrees.
 
-These are stored values. They are counted, but cannot be derived again from this folder, because the lists of fetched pages, the long texts, the explanations with their expected facts, and the test programs are not in it: teacher-forced results (`all_tokens_first`), whether the evidence was there (`answer_pages_fetched`, `evidence_in_prompt`, `evidence_there`), `repeating`, `facts_written`, the passed tests of the code (`passed_base`, `passed_plus`), and the labels of the judges.
+These are stored values. They are counted, but cannot be derived again from this folder, because the lists of fetched pages, the long texts, the explanations with their expected facts, and the test programs are not in it: teacher-forced results (`all_tokens_first`), whether the evidence was there (`answer_pages_fetched`, `evidence_in_prompt`, `evidence_there`), `repeating`, `facts_written`, the passed tests of the code (`passed_base`, `passed_plus`), and the labels and marks of the judges (`covered`, `wrong_statements`).
 
 ## Files
 
@@ -40,15 +40,19 @@ These are stored values. They are counted, but cannot be derived again from this
 | `runs/1048576-speed-short.json` | speed tests: every answer to the far and near questions with its automatic score and timings |
 | `runs/1048576-speed-long.json` | speed tests: length, timings and SHA-256 of the long texts. `question` is the far question whose topic the text is about. The texts quote the transcripts and are not included, and neither are the prompts |
 | `runs/1048576-long-text-reading.json` | second and third speed tests: what two LLM judges said about 36 pairs of long texts, without knowing the settings: which text is better, and which is broken |
-| `runs/1048576-release.json` | check of the published build: the questions and long texts of the third speed test again, through `tatkv ask`, with the patched llama.cpp and with the release package (`unmodified`), and the long texts of the second test with the settings of v0.1 and the release package (`texts_v01`). `texts_first` are the long texts of the first run of this check, when the engine still chose tokens with a slow loop |
+| `runs/1048576-release.json` | check of the published build: the questions of the third speed test again, through `tatkv ask`, and its long texts, with the settings of `ask` but without its stop at the first line break; both with the patched llama.cpp and with the release package (`unmodified`). `texts_v01` are the long texts of the second test with the settings of v0.1 and the release package. `texts_first` are the long texts of the first run of this check, when the engine still chose tokens with a slow loop |
 | `runs/1048576-release-021.json` | the same check with the Windows engine of v0.2.1 and the release package, each long text once |
+| `runs/1048576-release-022.json` | the far and near questions through `tatkv ask` with the defaults of v0.2.2 (the message twice) and the patched llama.cpp, and the same long texts with the message once and twice, again without the stop at the first line break |
+| `runs/1048576-release-022-package.json` | the same check with the unmodified release package. Other programs were running at that time, so its timings are not used |
 | `runs/prefill-builds.json` | the first 45,056 tokens of the text, prefilled with our own build, the release package and the patched build: time, and SHA-256 of the saved pages and states |
 | `runs/1048576-several-places.json` | 160 questions with evidence in two to five places, and every answer in ten forms with its automatic score. `part`: 40 questions to choose the best form for TAT-KV and the best one for plain RAG, 120 for the comparison of the two |
-| `runs/1048576-explanations.json` | 45 explanations in five forms: which of the expected facts appear in the text, length, time and SHA-256. The prompts, the texts and the expected facts are not included |
+| `runs/1048576-twice.json` | the message once and twice: every answer to the 120 questions of the comparison in `1048576-several-places.json`, and to 35 new questions with evidence in several places |
+| `runs/1048576-explanations.json` | 45 explanations in six forms: which of the expected facts appear in the text, length, time and SHA-256. The prompts, the texts and the expected facts are not included |
+| `runs/whole-text.json` | Two sets of 30 questions about a text as a whole, with the key points of a complete answer. For each form (seven in the first set, three in the second, seven when the second set was marked again in `round` 3) and each of two LLM judges: the key points that the answer covers, the number of wrong statements, and the SHA-256 of the answer. The first judge is Claude Sonnet, the second Gemini 4. The answers quote the texts and are not included. The judges marked them together with other variants of both sides: 11 in round 1, 4 in round 2, none in round 3. Two of the 4 were attempts to repair TAT-KV; neither reached the line fixed beforehand. Round 3 had four planned comparisons, one for each step from `text_64_fewer_headings` over `separated_64_and_text_8`, `raw_64_and_text_8` and `kv_64_short_context_and_text_8` to `kv_64_and_text_8`. Only the last one, into the long context, was clear after the correction for four comparisons (Holm, p 0.002). For step 2, README.md compares `headed_64_and_text_8` with `raw_64_and_text_8` in both sets |
 | `runs/1048576-code.json` | HumanEval+: which tasks passed the original tests (`passed_base`) and the Plus tests (`passed_plus`), length and time |
 | `runs/8128-nvidia-l4.json` | the only run on an NVIDIA card: machine, libraries, prefill of 8,128 tokens, and three questions without drafting and with the defaults |
 | `rescoring.json` | the answers to the far questions, scored again by an LLM judge (one judgment per answer) |
-| `verify.py`, `speed_test.py`, `release.py`, `other_tests.py`, `nvidia.py`, `stats.py` | the check described above |
+| `verify.py`, `speed_test.py`, `release.py`, `other_tests.py`, `nvidia.py`, `twice.py`, `whole_text.py`, `stats.py` | the check described above |
 | `mark.py`, `mark_list.py` | scoring |
 
 ## Terms in the records
@@ -75,7 +79,10 @@ These are stored values. They are counted, but cannot be derived again from this
 | `same_prompt` | is the prompt of this question the same as in the third speed test? |
 | `whole_seconds` | from the question to the end of the answer, through the front end |
 | `repeating` | did the long text get stuck in a repetition? It did if it ends with the same 8 or more characters three times in a row, or contains a sentence of 12 or more characters three times (sentences that quote the topic from the prompt do not count) |
+| `times` | how often the message (text windows, instruction, question) was given. In `1048576-release.json` it is the number of the run |
 | `facts_written` | for each expected fact of an explanation: does the value or name appear in the text? |
+| `round` | questions about the text as a whole: answers with the same number were marked together, under random letters |
+| `covered`, `wrong_statements` | according to one judge: for each key point, does the answer contain it? And how many statements of the answer contradict the key points or the quotes behind them? Statements that the judge could not check are not counted |
 
 | Prompt (`form`) | Meaning |
 |---|---|
@@ -96,6 +103,14 @@ The questions about several places and the explanations have forms of their own,
 | Form | Meaning |
 |---|---|
 | `kv_64_and_text_8`, `kv_64` | on the saved session: KV of the 64 best windows, with or without the text of the 8 best |
+| `ask` | in `1048576-twice.json`: what `tatkv ask` does, with BM25 only: KV of the 64 best windows and text of the 8 best |
+| `kv_64_and_text_8_twice` | explanations only, on the saved session: `kv_64_and_text_8` with the message twice |
+| `text_64`, `text_8`, `text_8_session_open` | questions about the text as a whole only: plain RAG with the text of the 64 or 8 best windows, and the prompt with 8 windows on the saved session without fetched KV |
+| `text_64_fewer_headings` | as `text_64`, but only the 8 best windows are preceded by the name of the document that they come from, as in `kv_64_and_text_8` |
+| `headed_64_and_text_8` | questions about the text as a whole only, `llama-server`: the 64 best windows with headings and separators in front of the message with the text of the 8 best |
+| `separated_64_and_text_8` | the same without the headings |
+| `raw_64_and_text_8` | the same without headings and separators: only the raw tokens, as in the KV pages |
+| `kv_64_short_context_and_text_8` | the same raw tokens, read by the TAT-KV engine into a session of their own: KV of all of them, and the message with the text of the 8 best |
 | `kv_8` | explanations only, on the saved session: KV of the 8 best windows |
 | `rag_64`, `rag_8`, `rag_8_bm25_only` | plain RAG: text of the 64 or 8 best windows, empty cache |
 | `rag_two_searches` | plain RAG: the model reads 8 windows, writes a second search, and answers from the text of both. `n_prompt` and the time are the sums of both prompts |

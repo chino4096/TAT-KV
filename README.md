@@ -2,9 +2,9 @@
 
 **Paged KV cache on top of llama.cpp: 1M-token contexts with a 27B hybrid model on a 16 GB consumer GPU.**
 
-![License: MIT](https://img.shields.io/badge/license-MIT-257de0) ![Platform: Windows 11, Linux](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux-666666) ![Measured on: RX 9070 XT 16 GB](https://img.shields.io/badge/measured%20on-RX%209070%20XT%2016%20GB-f47230) ![Status: v0.2.1 research release](https://img.shields.io/badge/status-v0.2.1%20research%20release-666666)
+![License: MIT](https://img.shields.io/badge/license-MIT-257de0) ![Platform: Windows 11, Linux](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux-666666) ![Measured on: RX 9070 XT 16 GB](https://img.shields.io/badge/measured%20on-RX%209070%20XT%2016%20GB-f47230) ![Status: v0.2.2 research release](https://img.shields.io/badge/status-v0.2.2%20research%20release-666666)
 
-The context is prefilled once through a fixed-size KV cache in VRAM. Older KV pages move to RAM and the SSD, while the model's recurrent layers carry state over the whole context. For each question, BM25 finds the best matching windows (192 tokens each, overlapping). The KV of the 64 best, together about 7,400 tokens, is copied back into VRAM; since v0.2, the text of the 8 best (about 1,000 tokens) is also read again before the question. The long context itself is never prefilled again.
+The context is prefilled once through a fixed-size KV cache in VRAM. Older KV pages move to RAM and the SSD, while the model's recurrent layers carry state over the whole context. For each question, BM25 finds the best matching windows (192 tokens each, overlapping). The KV of the 64 best, together about 7,400 tokens, is copied back into VRAM; since v0.2, the text of the 8 best (about 1,000 tokens) is also read again before the question, and since v0.2.2 this text and the question are given [twice in a row](#the-message-twice-since-v022). The long context itself is never prefilled again.
 
 <!-- headline:start -->
 - **Decode at 1,048,576 tokens: 101 tok/s** on texts of up to 300 tokens, counted after the first token, with the defaults of v0.2 and the llama.cpp patch of this repository; 65 tok/s with the defaults and the unmodified release of llama.cpp, 40 tok/s with the settings of v0.1. The defaults use *relaxed* drafting, which also keeps some tokens that are not the first choice of the model. With strict drafting (greedy decoding) and the patch it was 84 tok/s
@@ -12,12 +12,13 @@ The context is prefilled once through a fixed-size KV cache in VRAM. Older KV pa
 - **TTFT 1.5 s** with the text of 8 windows, 0.3 s with the fetched KV alone (medians; time in the engine, without the search)
 - **Peak VRAM: 8.83 GiB** while answering with the defaults of v0.2, 8.25 GiB for the prefill and with the settings of v0.1 (process, weights included)
 - **Prefill: 1,048,576 tokens in 28 min 18 s** (618 tok/s), saved as a 19.7 GiB session that reopens after a restart
-- **Plain RAG gives as many correct answers on these questions, without the prefill: 91% (181/198)**, with the text of the 8 best BM25 windows (about 1,000 tokens, median 0.8 s until the first token, without the search). On explanations with several facts, plain RAG was better. See [When to use this, and when plain RAG](#when-to-use-this-and-when-plain-rag)
+- **Plain RAG gives as many correct answers on these questions, without the prefill: 91% (181/198)**, with the text of the 8 best BM25 windows (about 1,000 tokens, median 0.8 s until the first token, without the search). On explanations with several facts and on questions about the text as a whole, plain RAG was better. See [When to use this, and when plain RAG](#when-to-use-this-and-when-plain-rag)
 <!-- headline:end -->
+- **`ask` gives its message twice since v0.2.2; the lines above are with the message once.** With the message twice, 75 instead of 56 of 120 questions with evidence in several places were right, and 182 of 198 with evidence in one place. Plain RAG gains as well (71 instead of 60 of the 120), so this is no advantage over it. The first token of these short answers came after 3.4 s instead of 1.4 s (medians, without the search); long texts were written at 106 tok/s. See [The message twice](#the-message-twice-since-v022)
 - **No training, no fine-tuning, no change to the GGUF.** Ternary-Bonsai-2.5-27B: about 2 bits per weight (7 GiB), 16 attention layers and 48 recurrent layers
 - **One PC:** Radeon RX 9070 XT 16 GB, Ryzen 7 7800X3D, 32 GB RAM, one NVMe SSD, Windows 11. Linux with an NVIDIA card works since v0.2.1, but that was [checked only once](#linux-and-nvidia-since-v021), with a short text on an L4
 
-This is **not** full attention over 1M tokens, and it is **not** O(1) overall. VRAM is O(1); RAM + SSD and prefill time are O(T). Compared with plain RAG with a suitable prompt, no advantage in accuracy was found. On short questions, plain RAG with 8 windows also writes its first token sooner than the defaults of v0.2. See [Limitations](#limitations) and [When to use this, and when plain RAG](#when-to-use-this-and-when-plain-rag).
+This is **not** full attention over 1M tokens, and it is **not** O(1) overall. VRAM is O(1); RAM + SSD and prefill time are O(T). Compared with plain RAG with a suitable prompt, no advantage in accuracy was found. On short questions, plain RAG with 8 windows also writes its first token sooner than `ask` with its defaults. `ask` answers in one line: it stops at the first line break. The long texts behind the decode speed were written without this stop. See [Limitations](#limitations) and [When to use this, and when plain RAG](#when-to-use-this-and-when-plain-rag).
 
 ![Peak VRAM by context length: 8.16 to 8.25 GiB with TAT-KV (measured), 10.2 GiB (measured) to 26.0 GiB (calculated) with the full KV in VRAM](docs/vram.png)
 
@@ -77,7 +78,7 @@ Right: two-shot prompt, scored automatically. 119 of the 198 questions at 1,048,
 
 1. **Prefill with eviction.** The KV is split into pages of 64 tokens (1.1 MiB). VRAM holds the last 4,096 tokens and a pool of 512 pages: the first 2 pages, a scaffold of 58 pages spread evenly over the context, and the most recent older pages. Every page that leaves the 4,096-token window is also written to RAM or the SSD. When the pool is full, its oldest pages make room; the first pages and the scaffold stay.
 2. **Session save.** The KV and the recurrent state are written to a folder, with the tokens of the text, so a session survives a restart. It opens only with the model file it was saved with, and with the same llama.cpp libraries unless `--other-libraries` is given (checked at every start).
-3. **Retrieval and page-in.** The query is matched against the text with BM25 over character 2- and 3-grams, in windows of 3 pages (192 tokens), one around every page. The 64 best windows partly overlap; together they are about 115 pages or 7,400 tokens, which are copied into VRAM. Since v0.2, the text of the 8 best windows is also put before the question, and the model reads it again. After the answer, the state is rolled back, so every query starts from the same session.
+3. **Retrieval and page-in.** The query is matched against the text with BM25 over character 2- and 3-grams, in windows of 3 pages (192 tokens), one around every page. The 64 best windows partly overlap; together they are about 115 pages or 7,400 tokens, which are copied into VRAM. Since v0.2, the text of the 8 best windows is also put before the question, and the model reads it again; since v0.2.2, it reads this text and the question twice. After the answer, the state is rolled back, so every query starts from the same session.
 4. **RoPE distance compression beyond the trained length.** The model was trained up to 262,144 tokens. In longer contexts, distances from the question of up to 65,536 tokens stay as they are. Larger ones, up to the start of the context, are mapped linearly into 65,536–131,072, page by page (tokens inside a page keep their spacing). This is applied to K when a page is loaded; the files on the SSD do not change.
 5. **Fewer page slots and drafting while answering (since v0.2).** The time per token grows with the number of KV cells in use. `ask` therefore reopens the session with a pool of 208 page slots: 60 for the first pages and the scaffold, which always stay, and 148 that hold the most recent older pages until fetched pages replace them. The last 4,096 tokens have cells of their own, the other pages stay in RAM or on the SSD, and the recurrent state is the saved one. Up to 4 tokens are drafted ahead: copied from the prompt or from the answer so far when at least 3 tokens repeat, otherwise by the NextN head in the GGUF (multi-token prediction, MTP), which continues on its own drafts. The main model computes the next token and the drafts in one batch, as in the MTP drafting of llama.cpp. The drafts that are not kept are rolled back. The head sees only the prompt and the answer so far, not the context.
 6. **Strict or relaxed drafting.** Strict: a drafted token is kept only if it is the most likely token of the main model. Relaxed: it is also kept if its probability is at least R times that of the most likely token. `--accept R` sets this (default 0.2, larger is stricter), and `--accept 0` switches to strict. Tokens with digits, kanji numerals or a percent sign are always strict. Relaxed drafting is faster, but it is no longer greedy decoding: the answer can differ from the one without drafting.
@@ -151,7 +152,7 @@ All three were met, **the first two with zero margin**.
 
 ### Speed tests (since v0.2)
 
-Three tests on the saved session of 1,048,576 tokens looked for faster settings than those of v0.1. In each run, the engine answered the 222 far and near questions (chat template, KV of 64 windows) and wrote *long texts* of at most 300 tokens about topics of far questions: 12 topics in the first test, these and 12 new ones in the second, and those 12 new ones and another 12, each written twice, in the third. The windows had been searched beforehand; only the last two rows of the table went through `tatkv ask`.
+Three tests on the saved session of 1,048,576 tokens looked for faster settings than those of v0.1. In each run, the engine answered the 222 far and near questions (chat template, KV of 64 windows) and wrote *long texts* of at most 300 tokens about topics of far questions: 12 topics in the first test, these and 12 new ones in the second, and those 12 new ones and another 12, each written twice, in the third. The windows had been searched beforehand. Only the last two rows of the table are from the published build, with the 222 questions asked through `tatkv ask`.
 
 *Drafted* tokens are guessed ahead and checked by the main model in one batch (speculative decoding). *Strict*: a draft is kept only if it is the first choice of the model. *Relaxed*: it is also kept if its probability is at least 0.2 times that of the first choice. *Own build*, *patched* and *release package* are the [builds of llama.cpp](#evaluation).
 
@@ -164,8 +165,8 @@ Three tests on the saved session of 1,048,576 tokens looked for faster settings 
 | 208 page slots, 4 tokens drafted, strict | patched | 84.0 tok/s | 161/198 | 21/24 | 0.29 s | 8.83 GiB | 0 of 24 |
 | 208 page slots, 4 tokens drafted, relaxed | patched | 103.9 tok/s | 160/198 | 20/24 | 0.29 s | 8.82 GiB | 0 of 24 |
 | **The same, plus the text of 8 windows (defaults of v0.2)** | patched | **101.0 tok/s** | 180/198 | 18/24 | 1.54 s | 8.83 GiB | 0 of 24 |
-| Check: `tatkv ask`, defaults of v0.2 | patched | 104.9 tok/s | 180/198 | 19/24 | 1.37 s | 8.61 GiB | 0 of 24 |
-| Check: `tatkv ask`, defaults of v0.2 | release package | 64.8 tok/s | 180/198 | 19/24 | 1.44 s | 8.67 GiB | 0 of 24 |
+| Check of the published build, defaults of v0.2 | patched | 104.9 tok/s | 180/198 | 19/24 | 1.37 s | 8.61 GiB | 0 of 24 |
+| Check of the published build, defaults of v0.2 | release package | 64.8 tok/s | 180/198 | 19/24 | 1.44 s | 8.67 GiB | 0 of 24 |
 <!-- speed:end -->
 
 ![Decode at 1,048,576 tokens: 40 tok/s with the settings of v0.1, 65 with the defaults of v0.2 and the release package of llama.cpp, 84 with the patch and strict drafting, 101 with the patch and the defaults. Far questions right: 81, 91, 81 and 91%, plain RAG 91%](docs/decode.png)
@@ -187,7 +188,7 @@ Three tests on the saved session of 1,048,576 tokens looked for faster settings 
 - **Third test** (patched, the defaults of v0.2): the first pass over the 24 topics gave 101.9, the second 100.1 tok/s, with the same texts. 45% of the drafted tokens were kept, and one batch of the main model gave 2.8 tokens on average.
 - **Memory.** Drafting 2 tokens takes about 0.7 GiB of VRAM: 8.24 GiB without and 8.93 with drafting at 512 page slots, 7.90 and 8.59 at 256. With 208 page slots, 4 tokens drafted and the patch, the peak was 8.83 GiB; its parts were not measured separately.
 - **Short answers gain little** from drafting, because most of their time is TTFT: without the text of the windows, the mean engine time went from 0.41 to 0.38 s per answer. With the text it is longer, because the text is computed before the first token.
-- **Check of the published build** (last two rows): the questions and topics of the third test again, this time through `tatkv ask` and with an engine built with the steps [below](#quickstart), once with the patched llama.cpp and once with the release package. For 26 of the 222 questions the prompt differs from the third test, because `ask` also looks for text windows in the last 4,096 tokens. With the patch, 196 of the other 196 answers and 48 of the 48 long texts were identical to the third test. With the release package, which wrote every long text only once, 192 of these 196 answers and 0 of the 24 long texts were identical. Other texts are expected here: without the patch, the NextN head drafts from the whole vocabulary instead of a part of it, and relaxed drafting keeps every draft that is likely enough. Through the front end, a short question took 1.9 s (median) from the question to the end of the answer. This is the second run of the check. The first run gave the same texts, but only at 94.2 tok/s with the patch and 61.3 tok/s with the release package: the engine is compiled for AVX2 here, and chose each token in a plain loop over the whole vocabulary, which took 1.1 ms; the engine of the third test used AVX-512. The published engine now picks vector code for the CPU at run time (0.2 ms), and everything was measured again.
+- **Check of the published build** (last two rows): the third test again with an engine built with the steps [below](#quickstart), once with the patched llama.cpp and once with the release package. The questions went through `tatkv ask`. For the long texts, a test program gave the engine the prompts of the third test and the settings of `ask`, but without its stop at the first line break. For 26 of the 222 questions the prompt differs from the third test, because `ask` also looks for text windows in the last 4,096 tokens. With the patch, 196 of the other 196 answers and 48 of the 48 long texts were identical to the third test. With the release package, which wrote every long text only once, 192 of these 196 answers and 0 of the 24 long texts were identical. Other texts are expected here: without the patch, the NextN head drafts from the whole vocabulary instead of a part of it, and relaxed drafting keeps every draft that is likely enough. Through the front end, a short question took 1.9 s (median) from the question to the end of the answer. This is the second run of the check. The first run gave the same texts, but only at 94.2 tok/s with the patch and 61.3 tok/s with the release package: the engine is compiled for AVX2 here, and chose each token in a plain loop over the whole vocabulary, which took 1.1 ms; the engine of the third test used AVX-512. The published engine now picks vector code for the CPU at run time (0.2 ms), and everything was measured again.
 - **Not measured:** other texts, context lengths and cards.
 
 </details>
@@ -276,7 +277,7 @@ The simpler alternative: find the windows with the same BM25 search, and let `ll
 | Reference: `llama-server`, the question alone | 133 | 0.14 s | 0/120 | 4/120 (3%) | 1–8% |
 <!-- several:end -->
 
-TAT-KV got 42 and plain RAG 51 of the 120 right: no difference could be shown (10 right only with TAT-KV, 19 only with plain RAG, two-sided sign test, p = 0.14; difference -7.5 points, 95% CI -16.6 to +1.4). Plain RAG with BM25 alone and 8 windows got 53, with the first token after 0.90 s; it was planned as a reference, not as a form to choose. With two searches, the model reads 8 windows, writes a second query, and answers from the text of both; tokens and time are those of both prompts together. **On these questions, reading was worse with the session open:** from the text of the evidence alone, `llama-server` answered 79 of 120 correctly (first token after 0.73 s); from the same text with the session of 1,048,576 tokens open, TAT-KV answered 52 (1.44 s). The cause was not isolated. The questions were written and checked by LLMs (Gemini 4) on the same transcripts, and 32 of the 120 can also be answered when one of the places is missing.
+TAT-KV got 42 and plain RAG 51 of the 120 right: no difference could be shown (10 right only with TAT-KV, 19 only with plain RAG, two-sided sign test, p = 0.14; difference -7.5 points, 95% CI -16.6 to +1.4). Plain RAG with BM25 alone and 8 windows got 53, with the first token after 0.90 s; it was planned as a reference, not as a form to choose. With two searches, the model reads 8 windows, writes a second query, and answers from the text of both; tokens and time are those of both prompts together. **On these questions, reading was worse with the session open:** from the text of the evidence alone, `llama-server` answered 79 of 120 correctly (first token after 0.73 s); from the same text with the session of 1,048,576 tokens open, TAT-KV answered 52 (1.44 s). The cause was not isolated. With [the message twice](#the-message-twice-since-v022), both get better and the gap stays. The questions were written and checked by LLMs (Gemini 4) on the same transcripts, and 32 of the 120 can also be answered when one of the places is missing.
 
 #### Explanations with several facts
 
@@ -290,14 +291,85 @@ TAT-KV got 42 and plain RAG 51 of the 120 right: no difference could be shown (1
 | Plain RAG, text of 64 windows, all at once | 192/210 (91%) | 6.4 s | 8.9 s | 0 of 45 |
 | Plain RAG, text of 64 windows, in sections | 190/210 (90%) | 7.6 s | 32.8 s | 0 of 45 |
 | TAT-KV, KV of 8 windows, all at once | 104/210 (50%) | 0.7 s | 3.9 s | 7 of 45 |
+| TAT-KV, KV of 64 windows and text of 8, all at once, message twice | 177/210 (84%) | 4.9 s | 8.1 s | 0 of 45 |
 <!-- explanations:end -->
 
-The comparison that was planned: written in sections, TAT-KV got 173 and plain RAG 190 of the 210 facts right (exact permutation test over the prompts, p = 0.004). All at once, it was 165 and 192 (p = 0.00007). Writing in sections stopped the repetitions of TAT-KV, but took longer. In sections, the time to first token also includes the outline. The score only checks whether each name, number or date is in the text, not whether the rest is right.
+The comparison that was planned: written in sections, TAT-KV got 173 and plain RAG 190 of the 210 facts right (exact permutation test over the prompts, p = 0.004). All at once, it was 165 and 192 (p = 0.00007). All at once with the message twice (measured later), TAT-KV got 177 facts, and none of the 45 texts got stuck (message once: 165 and 5). A gain in facts over the message once could not be shown (p = 0.10), and plain RAG stays ahead. Writing in sections stopped the repetitions of TAT-KV, but took longer. In sections, the time to first token also includes the outline. The score only checks whether each name, number or date is in the text, not whether the rest is right.
+
+#### Questions about the text as a whole
+
+Questions that no single passage answers: how something changed, all cases of something, the main lines, or whether the text says something at all. There are two sets of 30. In each, 20 are about the transcripts and 10 about two annual reports of the Japanese environment ministry (452,608 tokens, a session of their own). For these 60 questions, 489 key points of complete answers had been written down beforehand, and a program had found the quotes behind each of them in the text. Both sides used the combined search and the patched llama.cpp, got their message once, and wrote at most 700 tokens: TAT-KV with relaxed drafting as in v0.2, but with 512 page slots, `llama-server` with strict drafting and a context that holds the whole prompt (16,384 to 32,768 tokens). Two LLM judges, the first Claude Sonnet, the second Gemini 4, marked which key points an answer covers, and counted statements that contradict them, without knowing how an answer had been written. Percentages are means over the questions of a set, so every question counts the same; intervals and p values are those of the first judge. The questions and the key points come from an LLM as well (Gemini 4). The main comparisons were fixed beforehand. The second set was written after the first results, in the same way but on other topics, to test whether missing headings explain the gap.
+
+<!-- whole:start -->
+| Key points covered (mean over the questions) | First judge | First judge, only transcripts (1,048,576 tokens) | First judge, only annual reports (452,608 tokens) | Second judge | Wrong statements, total (first / second judge) |
+|---|---:|---:|---:|---:|---:|
+| **First set** |  |  |  |  |  |
+| TAT-KV: KV of 64 windows and text of 8 | 24% | 17% | 37% | 19% | 43 / 44 |
+| TAT-KV without the fetched KV: text of 8 | 15% | 12% | 22% | 11% | 46 / 43 |
+| `llama-server`, empty context: text of 8 | 14% | 13% | 16% | 8% | 48 / 41 |
+| Plain RAG: text of 64 windows | 38% | 35% | 45% | 29% | 29 / 29 |
+| **Second set** |  |  |  |  |  |
+| TAT-KV: KV of 64 windows and text of 8 | 17% | 14% | 22% | 15% | 67 / 54 |
+| Plain RAG: text of 64 windows | 36% | 31% | 46% | 34% | 35 / 29 |
+| Plain RAG with the headings of the 8 best windows only | 36% | 31% | 46% | 30% | 30 / 27 |
+<!-- whole:end -->
+
+Both sides are far from complete answers.
+
+- **Plain RAG was better in both sets.** In the first set, plain RAG with the text of all 64 windows covered 14.5 points more than TAT-KV (95% CI 7.3 to 21.7, p < 0.001; second judge: 10.3). In the second set, it covered 19.5 points more (95% CI 12.0 to 26.9, p < 0.001; second judge: 19.2). TAT-KV also made more statements that contradict the key points: 43 and 44 in the first set (first and second judge), plain RAG 29 and 29; in the second set 67 and 54, plain RAG 35 and 29.
+- **It is open whether TAT-KV adds anything to the text of the 8 windows here.** In the first set, TAT-KV covered 9.7 percentage points more of the key points than the text of the 8 windows alone in an empty context (95% CI 2.9 to 16.5, p = 0.005; second judge: 10.7). Compared with the same prompt in the open session without the fetched KV, it was 8.6 points (95% CI 1.9 to 15.2, p = 0.011; second judge: 7.8). In the second set (a later marking, described below), no gain over the text of the 8 windows alone in an empty context could be shown: +0.8 points (95% CI -4.2 to +5.8, p = 0.793; second judge: +0.0). The open session without the fetched KV was not measured in that set.
+
+Where the gap comes from was tested in four steps from plain RAG to TAT-KV. In plain RAG, one message contains the text of the 64 windows and the question.
+
+1. `llama-server` reads the 64 windows first, before the message starts. The message then contains the text of the 8 best ones once more and the question, as in TAT-KV.
+2. In the 64 windows before the message, headings and separators are left out, so that only raw tokens of the file remain, as in the KV pages. The 8 windows in the message keep theirs. A heading names the document that a window comes from: meeting and date, or year and chapter. KV pages have none, because they hold only what the file says at that place, and the transcripts had been joined without names and dates.
+3. The TAT-KV engine reads the same tokens into a session of their own (5,824 to 9,344 tokens) and answers with the saved and restored KV of all of them.
+4. The KV of the same windows comes from the session of the whole text. This is TAT-KV.
+
+<!-- steps:start -->
+| Difference in key points covered, in percentage points (95% CI) | First set | Second judge | Second set | Second judge |
+|---|---:|---:|---:|---:|
+| Plain RAG instead of TAT-KV | +14.5 (+7.3 to +21.7) | +10.3 | +19.5 (+12.0 to +26.9) | +19.2 |
+| Step 1: all 64 windows in one message, not before it with 8 of them again in it | +3.1 (-2.1 to +8.2) | +3.3 | +5.7 (+0.8 to +10.6) | +5.4 |
+| Step 2: the windows before the message with headings and separators, not only raw tokens | +8.7 (+2.7 to +14.7) | +5.7 | +0.1 (-3.6 to +3.8) | +0.4 |
+| Step 3: raw tokens in `llama-server`, not saved and restored KV | -0.2 (-4.6 to +4.3) | -1.6 | +1.8 (-1.9 to +5.5) | +2.2 |
+| Step 4: this KV from a short session, not from the long one | +2.9 (-3.2 to +9.0) | +2.9 | +13.0 (+5.4 to +20.5) | +12.7 |
+| TAT-KV instead of the text of the 8 windows alone in an empty context | +9.7 (+2.9 to +16.5) | +10.7 | +0.8 (-4.2 to +5.8) | +0.0 |
+<!-- steps:end -->
+
+Positive numbers mean more key points with the form named first; the intervals are those of the first judge. In the second set, the first row comes from the same marking as the table above, and the other rows from a later marking with more forms, in which TAT-KV was marked again. In step 1, only the 8 best windows had headings there, on both sides: the 64 windows before the message had separators only. Step 2 compares all headings and separators with raw tokens, as in the first set. The steps of the second set therefore do not join up, and they do not add up to the first row. The link between steps 1 and 3 is separators alone instead of raw tokens (-2.0 points, 95% CI -6.2 to +2.3, p = 0.357; second judge: -4.6). This comparison and steps 1, 3 and 4 were the main ones of that marking. After the correction for these four comparisons (Holm), only step 4 was clear (p = 0.002; step 1: p = 0.070).
+
+- **Headings and separators helped in the first set; in the second, no effect could be shown.** In the first set, step 2 was the largest one (+8.7 points, p = 0.003; second judge: +5.7, p = 0.061). In the second set, no difference could be shown for it (+0.1 points, p = 0.972). The same holds for the headings inside the message (rows of the first table): plain RAG with all of them covered 0.4 points more than with those of the 8 best windows only (95% CI -5.4 to 6.1, p = 0.904; second judge: 3.7).
+- **The long session made the largest difference in the second set; in the first, no effect could be shown.** In the second set, step 4 was the largest one (+13.0 points, p < 0.001; second judge: +12.7, p < 0.001); in the first, no difference could be shown for it (+2.9 points, p = 0.337). What exactly matters in it (the KV itself, the recurrent state, the distances, the other pages in the cache) was not separated.
+- **Saving and restoring the KV (step 3) made no difference that could be shown** in either set.
+
+### The message twice (since v0.2.2)
+
+`ask` puts the text of the 8 best windows, the instruction and the question into one message. Since v0.2.2 it gives this message twice in a row, word for word; `--text-copies 1` gives it once. That a repeated prompt helps language models is known ([Prompt Repetition](https://arxiv.org/abs/2512.14982)), and recurrent ones in particular ([Just Read Twice](https://arxiv.org/abs/2407.05483)). Here it was tested on the [questions with evidence in several places](#questions-with-evidence-in-two-to-five-places), after several ways of asking had been compared on the 40 questions for choosing. The rules were fixed beforehand. "Only the text of the evidence" means that no search takes part: the right pages and their neighbors are in the prompt, and no KV is fetched.
+
+<!-- twice:start -->
+| 1,048,576 tokens, 120 questions with evidence in 2 to 5 places | Message once | Message twice | Right only once / only twice | Two-sided sign test, uncorrected |
+|---|---:|---:|---:|---:|
+| **`tatkv ask` (BM25), 208 page slots** (default) | 56 (47%) | 75 (62%) | 4 / 23 | p = 0.0003 |
+| TAT-KV, only the text of the evidence, 208 page slots | 60 (50%) | 83 (69%) | 3 / 26 | p < 0.0001 |
+| `tatkv ask` (BM25), 512 page slots | 63 (52%) | 74 (62%) | 6 / 17 | p = 0.0347 |
+| TAT-KV, only the text of the evidence, 512 page slots | 71 (59%) | 80 (67%) | 6 / 15 | p = 0.0784 |
+| Plain RAG, text of 8 windows (BM25) | 60 (50%) | 71 (59%) | 2 / 13 | p = 0.0074 |
+| `llama-server`, empty context, only the text of the evidence | 84 (70%) | 103 (86%) | 2 / 21 | p < 0.0001 |
+<!-- twice:end -->
+
+With the message once, `tatkv ask` answered 56 of the 120 questions with evidence in several places correctly, and 75 with the message twice (two-sided sign test, p = 0.0003); from only the text of the evidence it was 60 and 83 (p < 0.0001). On 35 more questions that had not been used in any run before, `tatkv ask` went from 16 to 19, and with only the text of the evidence it was 13 and 22; plain RAG with the message twice got 18.
+
+- **The gap to an empty context stays.** The same change also helps without a long context, so the gap stays: `llama-server` went from 84 to 103 with the text of the evidence. Why a long context makes the reading worse was not found out completely.
+- **Page slots.** Slots without a fetched page keep the most recent pages of the text, so their number matters without fetched KV, too. With the message once and only the text of the evidence, the 208 page slots of v0.2 were worse than the 512 of v0.1 (60 instead of 71 right, p = 0.0127; `tatkv ask`: 56 and 63). With the message twice, this loss was not seen (83 and 80; `tatkv ask`: 75 and 74).
+- **Plain RAG gains too.** Plain RAG with the message twice got 71; no difference to `ask` could be shown (14 right only with plain RAG, 18 only with `ask`, p = 0.5966).
+- **Check of the published build** with the patch: the questions of the third [speed test](#speed-tests-since-v02) through `tatkv ask`, and its long texts with the settings of `ask`, but without its stop at the first line break. With the defaults of v0.2.2, 182 of the 198 far and 21 of the 24 near questions were right (with v0.2: 180 and 19), and none of the 24 long texts got stuck in a repetition loop. With the release package instead of the patched build, it was 181 and 21, and none of the 24 long texts got stuck.
+- **The price is time.** The prompt is almost twice as long: the first token came after 3.4 s instead of 1.4 s (medians), and a short question took 4.1 s instead of 1.9 s. The 24 long texts were written at 106.4 tok/s with the message twice and at 101.9 tok/s with the message once.
 
 ### When to use this, and when plain RAG
 
-- **Plain RAG, if a search can find the passages.** With the chat template, it got at least as many answers right as TAT-KV in every planned comparison here. It needs no prefill of the whole context and no session of 19.7 GiB, and its long texts did not get stuck. The llama.cpp patch also works with `llama-server`.
-- **TAT-KV, to study how far a paged KV cache goes on one consumer GPU,** or as a base for work on long contexts. As a tool for finding facts it has no advantage here: it needs 28 minutes of prefill and 19.7 GiB on the SSD, and no kind of question was found on which its answers were more accurate than those of plain RAG. Only the recurrent layers carry state over the whole context, and that alone does not answer questions: without fetched KV, only 5% (10/198) of the far questions were answered correctly.
+- **Plain RAG, if a search can find the passages.** With the chat template, no comparison here showed an advantage of TAT-KV over it. It needs no prefill of the whole context and no session of 19.7 GiB, and its long texts did not get stuck. The llama.cpp patch also works with `llama-server`.
+- **TAT-KV, to study how far a paged KV cache goes on one consumer GPU,** or as a base for work on long contexts. As a tool for finding facts it has no advantage here: it needs 28 minutes of prefill and 19.7 GiB on the SSD, and no kind of question was found on which its answers could be shown to be more accurate than those of plain RAG. Only the recurrent layers carry state over the whole context, and that alone does not answer questions: without fetched KV, only 5% (10/198) of the far questions were answered correctly.
 - **The full KV in VRAM, if the text is short enough** (tested here with 126,976 tokens). An ordinary llama.cpp then sees the whole text, and nothing has to be paged or searched.
 
 <details>
@@ -319,16 +391,18 @@ At 126,976 tokens the VRAM slots still hold roughly the last quarter of the cont
 
 ## Limitations
 
-- **No advantage over plain RAG.** On the far questions, plain RAG with 8 windows of text got 181 of 198 right, TAT-KV 159 with the fetched KV alone, and RAG needs no 28-minute prefill ([comparison](#compared-with-plain-rag)). With the same text added to the saved session, TAT-KV got 180. On questions about several places, TAT-KV was 7.5 points behind; with 120 questions, no significant difference could be shown. In explanations with several facts, plain RAG was better.
+- **No advantage over plain RAG.** On the far questions, plain RAG with 8 windows of text got 181 of 198 right, TAT-KV 159 with the fetched KV alone, and RAG needs no 28-minute prefill ([comparison](#compared-with-plain-rag)). With the same text added to the saved session, TAT-KV got 180. On questions about several places, TAT-KV with the fetched KV alone was 7.5 points behind; with 120 questions, no significant difference could be shown. With the text of 8 windows and the message twice on both sides, it was 75 for TAT-KV and 71 for plain RAG, again without a significant difference. In explanations with several facts and on [questions about the text as a whole](#questions-about-the-text-as-a-whole), plain RAG was better.
 - **Not equivalent to full attention.** During prefill, the attention layers see only the scaffold and the most recent pages. Only the recurrent layers carry state over the whole context. How far this falls behind full attention at 524,288 tokens and beyond is unknown: that reference does not fit on this card.
 - **The approach depends on the model.** Ternary weights take 7 GiB for 27B parameters, and only 16 of the 64 layers have attention. A usual 27B model at Q4 fills most of a 16 GB card, and a model with attention in every layer needs about four times the KV.
 - **The retrieval of the front end is lexical only.** The far questions were written with at least two clues each (who, which policy, where, when, which number), so the right pages were almost always found. Queries that share no words with the text will miss.
-- **Long answers are worse than short ones.** Texts of 300 tokens often repeat themselves or make no sense in places, with every setting ([speed tests](#speed-tests-since-v02)). Explanations contained fewer of the expected facts than with plain RAG, and 5 of 45 got stuck in a repetition loop.
-- **Several places at once are hard.** Questions with evidence in two places at 524,288 tokens: 6/12. With two to five places at 1,048,576 tokens, it answered 42 of 120 correctly, and plain RAG 51.
-- **Not tested:** summaries, questions about the text as a whole, multi-turn chat.
+- **`ask` answers in one line.** It stops at the first line break, and after 64 tokens at the latest (`--max-new`). The long texts, the explanations and the answers about the text as a whole were written by test programs, with the engine but without this stop. `ask` has no option for that yet.
+- **Long answers are worse than short ones.** Texts of 300 tokens often repeat themselves or make no sense in places, with every setting ([speed tests](#speed-tests-since-v02)). Explanations contained fewer of the expected facts than with plain RAG, and 5 of 45 got stuck in a repetition loop (none with [the message twice](#the-message-twice-since-v022)).
+- **Several places at once are hard.** Questions with evidence in two places at 524,288 tokens: 6/12. With two to five places at 1,048,576 tokens, it answered 42 of 120 correctly, and plain RAG 51 (settings of v0.1; for the defaults of v0.2.2 see [above](#the-message-twice-since-v022)).
+- **Questions about the text as a whole get incomplete answers.** On two sets of 30, the answers of TAT-KV covered 24% and 17% of the key points, those of plain RAG 38% and 36% ([details](#questions-about-the-text-as-a-whole)).
+- **Not tested:** summaries, multi-turn chat.
 - **Finding the page is not enough.** Most wrong answers were given with all evidence pages already in VRAM (see [Evaluation](#evaluation)).
 - **Distances are distorted beyond 262,144 tokens.** Far passages keep their order, but the compression shrinks the distances between them. Questions about order or distance were not tested.
-- **One domain, one language, one model.** Japanese parliamentary transcripts and [Ternary-Bonsai-2.5-27B-Uncensored-Heretic](https://huggingface.co/OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF) (PQ2_0), a community derivative. The [original](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) has the same architecture and was not measured.
+- **One domain, one language, one model.** Japanese parliamentary transcripts (for 20 of the questions about the text as a whole, annual reports of a ministry) and [Ternary-Bonsai-2.5-27B-Uncensored-Heretic](https://huggingface.co/OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF) (PQ2_0), a community derivative. The [original](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) has the same architecture and was not measured.
 - **79 of the 198 far questions were new at 1,048,576 tokens.** The other 119 had already been scored at 524,288 tokens.
 - **One PC.** Everything was measured on one Radeon RX 9070 XT with Windows 11. From other hardware there is only [one short check on an NVIDIA L4](#linux-and-nvidia-since-v021).
 - **Most numbers come from the development version.** It answered prepared lists of questions, and mostly ran on our own build of llama.cpp ([builds](#evaluation)). The published source is the same engine plus the interactive query loop, code paths for AVX2 and English comments. It was checked with the questions and topics of the third [speed test](#speed-tests-since-v02).
@@ -379,19 +453,20 @@ rem ask as often as you like
 python -m tatkv ask sessions\minutes
 ```
 
-`ask` prints the answer, shows a retrieved excerpt, and reports whether a normalized match for the answer was found in the retrieved passages. A match helps you check the answer; it does not prove that the model used that passage. Use `-q "..."` for a single question and `--json` for scripts. Any UTF-8 text file from about 37,000 to 1,048,576 tokens works as input; shorter texts are refused, because an ordinary chat program can hold them in VRAM as a whole. `--language` (`en` or `ja`) of `read` sets the language of the prompt; without it, `language` in `config.json` does. `ask` uses the language of the session unless it gets its own `--language`. Languages other than Japanese were not evaluated.
+`ask` prints the answer (one line: it stops at the first line break), shows a retrieved excerpt, and reports whether a normalized match for the answer was found in the retrieved passages. A match helps you check the answer; it does not prove that the model used that passage. Use `-q "..."` for a single question and `--json` for scripts. Any UTF-8 text file from about 37,000 to 1,048,576 tokens works as input; shorter texts are refused, because an ordinary chat program can hold them in VRAM as a whole. `--language` (`en` or `ja`) of `read` sets the language of the prompt; without it, `language` in `config.json` does. `ask` uses the language of the session unless it gets its own `--language`. Languages other than Japanese were not evaluated.
 
 | Option of `ask` | Default | Meaning |
 |---|---|---|
 | `--as-text N` | 8 | windows whose text is read again before the question; 0 uses the fetched KV alone, and the first token comes sooner |
+| `--text-copies N` | 2 | 1 or 2: how often the text of these windows and the question are given. 2 gives more right answers, 1 the first token about 2 s sooner (as in v0.2). With `--as-text 0`, the question is always given once |
 | `--draft N` | 4 | tokens drafted ahead per batch, 0 to 8; 0 turns drafting off |
 | `--accept R` | 0.2 | relaxed drafting: also keep a drafted token whose probability is at least R times that of the most likely one (R above 0, up to 1; smaller is looser). It can change the answer. 0 switches it off: only the most likely token is kept, as without drafting |
 | `--pool-pages N` | 208 | page slots in VRAM while answering, at most as many as the session was saved with |
 | `--places N` | 64 | windows (3 pages each) whose KV is fetched, best first, as many as fit into the page slots |
-| `--max-new N` | 64 | longest answer in tokens |
+| `--max-new N` | 64 | longest answer in tokens; an answer also ends at its first line break |
 | `--other-libraries` | off | open a session that was saved with another build of llama.cpp (the rounding differs slightly) |
 
-`--as-text 0 --draft 0 --pool-pages 512` gives the settings of v0.1. Sessions saved with v0.1 can be opened without a new prefill. Values other than those in the [table above](#speed-tests-since-v02) were not measured.
+`--text-copies 1` gives the settings of v0.2, and `--as-text 0 --text-copies 1 --draft 0 --pool-pages 512` those of v0.1. Sessions saved with v0.1 can be opened without a new prefill. Values other than those in the [table above](#speed-tests-since-v02) were not measured.
 
 **4. Optional: the faster llama.cpp.** The patch in [`llama.cpp-patch/`](llama.cpp-patch/) is made for this release and for RDNA 4 (gfx1201). The README in that folder describes the build, which needs ROCm 7.1, and the settings in `config.json` (`library_dir`, `manifest`, `extra_path`, `environment`). Sessions saved with the release package can be opened with `--other-libraries`: the KV on the SSD stays the same, but the two builds round differently, so answers can differ in rare cases. The prefill of a text of 45,056 tokens ran at 802 tok/s with the patched build and its switches, at 746 tok/s with the release package, and at 747 tok/s with our own build, which was compiled on the same PC as the patched one. Longer texts were not prefilled with the patch.
 
@@ -435,6 +510,14 @@ The answer should be "amber kettle".
 
 ## Changes
 
+### v0.2.2
+
+- **`ask` gives its message twice by default:** more questions with evidence in several places are answered correctly, and the first token comes about 2 s later ([measured here](#the-message-twice-since-v022)). `--text-copies 1` for the message once, as before. 4,096 tokens are kept for a question and its answer; with a larger `--as-text` or `--max-new` than the defaults, the text may not fit twice, and `ask` stops with a message.
+- **New records:** the message once and twice, and [questions about the text as a whole](#questions-about-the-text-as-a-whole).
+- **Fixed:** `read` changed escape sequences that are written out in a text, such as `\n` or `\"` in source code, into the characters that they stand for. Sessions of such texts made with earlier versions contain the changed text: `read` them again. No result here is affected. The measured texts contain no backslashes, and the code benchmark was tokenized separately, without this fault.
+- **Correction:** the READMEs of v0.2 and v0.2.1 said that the check of the published build went through `tatkv ask`. That is true for its questions. Its long texts were written with the same engine and settings, but without the stop at the first line break, which `ask` has had since v0.1 and which the README did not mention. The numbers stay the same.
+- The engine is the same as in v0.2.1. Sessions saved with earlier versions can be opened as before.
+
 ### v0.2.1
 
 - **Linux and NVIDIA:** the engine and the front end also run on Linux, and there with the CUDA package of llama.cpp ([one short check](#linux-and-nvidia-since-v021)).
@@ -453,13 +536,13 @@ The prefill and the format of the sessions are the same.
 
 ## Receipts
 
-[`receipts/`](receipts/) contains the raw records of the runs behind every table and chart: memory, timings, the questions, and every short free answer. Of the long texts and explanations, it has only the timings, the scores and the SHA-256, because they quote the transcripts.
+[`receipts/`](receipts/) contains the raw records of the runs behind every table and chart: memory, timings, the questions, and every short free answer. The long texts, the explanations and the answers about the text as a whole are not included, because they quote the transcripts or the reports; the records have their scores and SHA-256 and, for the first two, the timings.
 
 ```bat
 python receipts\verify.py
 ```
 
-This scores every short free answer again from its text, recomputes the headline numbers, the result tables and the notes on memory and time, and compares them with this file (standard library only, exit code 0 if everything agrees). Teacher-forced results, the facts found in the explanations, the passed tests of the code and the labels of the judges are stored values: they are checked for completeness and counted. `python tests\test_verify.py` changes copies of the records in many ways and checks that every change is noticed. `python tests\test_ask_settings.py` checks, with a stand-in for the engine, which settings `ask` passes on (it needs `numpy`). `python docs\charts.py` redraws the charts as SVG from the same records.
+This scores every short free answer again from its text, recomputes the headline numbers, the result tables and the notes on memory and time, and compares them with this file (standard library only, exit code 0 if everything agrees). Teacher-forced results, the facts found in the explanations, the passed tests of the code, and the labels and marks of the judges are stored values: they are checked for completeness and counted. `python tests\test_verify.py` changes copies of the records in many ways and checks that every change is noticed. `python tests\test_ask_settings.py` checks, with a stand-in for the engine, which settings `ask` passes on (it needs `numpy`). `python docs\charts.py` redraws the charts as SVG from the same records.
 
 ## Related work
 

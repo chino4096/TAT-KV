@@ -16,7 +16,7 @@ REFERENCES = {'rag_8_bm25_only': 'Reference: plain RAG, text of 8 windows, BM25 
               'evidence_text_after_context': 'Reference: TAT-KV, the same text, no KV fetched', 'evidence_kv': 'Reference: TAT-KV, KV of the same pages', 'no_text': 'Reference: `llama-server`, the question alone'}
 FORMS = {**OURS, **RIVALS, **REFERENCES}
 WRITTEN = {'kv_64_and_text_8': 'TAT-KV, KV of 64 windows and text of 8, all at once', 'kv_64_and_text_8_in_sections': 'TAT-KV, KV of 64 windows and text of 8, in sections', 'rag_64': 'Plain RAG, text of 64 windows, all at once',
-           'rag_64_in_sections': 'Plain RAG, text of 64 windows, in sections', 'kv_8': 'TAT-KV, KV of 8 windows, all at once'}
+           'rag_64_in_sections': 'Plain RAG, text of 64 windows, in sections', 'kv_8': 'TAT-KV, KV of 8 windows, all at once', 'kv_64_and_text_8_twice': 'TAT-KV, KV of 64 windows and text of 8, all at once, message twice'}
 TOPICS, FACTS, TASKS = 45, 210, 164
 CODERS = {'208-draft-4-relaxed': 'TAT-KV, 1,048,576 tokens open, relaxed', '208-draft-4': 'TAT-KV, 1,048,576 tokens open, strict', 'llama-server': '`llama-server`, empty context, strict'}
 HASH = re.compile('[0-9a-f]{64}')
@@ -80,7 +80,7 @@ def check_code(r) -> None:
 SAID = {                     # what README.md says about these tests, with the names of the numbers
     'choosing': 'The best form of each side was chosen on %(choosing)d of these questions, and the two were compared once on the other %(main)d',
     'places': 'TAT-KV got %(ours)d and plain RAG %(rival)d of the %(main)d right: no difference could be shown (%(ours_only)d right only with TAT-KV, %(rival_only)d only with plain RAG, two-sided sign test, p = %(p_places).2f; difference %(places_diff)+.1f points, 95%% CI %(places_low)+.1f to %(places_high)+.1f)',
-    'placeslimit': 'On questions about several places, TAT-KV was %(places_less).1f points behind; with 120 questions, no significant difference could be shown',
+    'placeslimit': 'On questions about several places, TAT-KV with the fetched KV alone was %(places_less).1f points behind; with 120 questions, no significant difference could be shown',
     'severallimit': 'it answered %(ours)d of %(main)d correctly, and plain RAG %(rival)d',
     'bm25': 'Plain RAG with BM25 alone and 8 windows got %(bm25)d, with the first token after %(bm25_first).2f s; it was planned as a reference, not as a form to choose',
     'sameevidence': 'from the text of the evidence alone, `llama-server` answered %(text_alone)d of %(main)d correctly (first token after %(text_alone_first).2f s); from the same text with the session of 1,048,576 tokens open, TAT-KV answered %(text_after)d (%(text_after_first).2f s)',
@@ -88,6 +88,7 @@ SAID = {                     # what README.md says about these tests, with the n
     'topicsfacts': '%(topics)d prompts ask for %(facts)d facts in all, four to six each,',
     'sections': 'written in sections, TAT-KV got %(facts_ours)d and plain RAG %(facts_rival)d of the %(facts)d facts right (exact permutation test over the prompts, p = %(p_sections).3f)',
     'once': 'All at once, it was %(facts_ours_once)d and %(facts_rival_once)d (p = %(p_once).5f)',
+    'oncetwice': 'All at once with the message twice (measured later), TAT-KV got %(facts_ours_twice)d facts, and %(loops_twice)s of the %(topics)d texts got stuck (message once: %(facts_ours_once)d and %(loops_once)d). A gain in facts over the message once could not be shown (p = %(p_twice).2f), and plain RAG stays ahead',
     'code': 'solved %(code_relaxed)d of the %(tasks)d tasks with relaxed and %(code_strict)d with strict drafting, `llama-server` %(code_server)d (two-sided sign tests: p = %(p_plus_relaxed).2f and %(p_plus_strict).2f)',
     'codeloss': 'a loss of several points is not excluded either: with the Plus tests, the difference from `llama-server` was %(d_plus_relaxed)+.1f points with relaxed (95%% CI %(low_plus_relaxed)+.1f to %(high_plus_relaxed)+.1f) and %(d_plus_strict)+.1f with strict drafting (%(low_plus_strict)+.1f to %(high_plus_strict)+.1f)',
     'codebase': 'With the original tests it was %(base_relaxed)d, %(base_strict)d and %(base_server)d (p = %(p_base_relaxed).2f and %(p_base_strict).2f)',
@@ -120,7 +121,9 @@ def measure(r) -> tuple:
     parts = lambda x: 60 * sum(x['facts_written']) // len(x['facts_written'])           # 4, 5 and 6 facts divide 60
     flips = lambda a, b: sign_flips([parts(x) - parts(y) for x, y in zip(texts(a), texts(b))])
     p_sections, p_once = flips('kv_64_and_text_8_in_sections', 'rag_64_in_sections'), flips('kv_64_and_text_8', 'rag_64')
-    if not (p_sections < 0.05 and p_once < 0.05 and facts('rag_64_in_sections') > facts('kv_64_and_text_8_in_sections') and facts('rag_64') > facts('kv_64_and_text_8')):
+    p_twice = sign_flips([sum(x['facts_written']) - sum(y['facts_written']) for x, y in zip(texts('kv_64_and_text_8_twice'), texts('kv_64_and_text_8'))])          # as planned for this comparison: facts, not shares
+    loops = lambda form: sum(x['repeating'] for x in texts(form))
+    if not (p_sections < 0.05 and p_once < 0.05 and p_twice >= 0.05 and facts('kv_64_and_text_8') < facts('kv_64_and_text_8_twice') < facts('rag_64') and loops('kv_64_and_text_8_twice') < loops('kv_64_and_text_8') and facts('rag_64_in_sections') > facts('kv_64_and_text_8_in_sections') and facts('rag_64') > facts('kv_64_and_text_8')):
         r.problems.append('the explanations do not read as described')
     written = ['| %d prompts that ask for %d facts | Facts right | Time to first token, median (with the search) | Time for the whole text, median | Texts stuck in a repetition loop |' % (TOPICS, FACTS), '|---|---:|---:|---:|---:|',
                *(row(name, ['%d/%d (%.0f%%)' % (facts(form), FACTS, 100 * facts(form) / FACTS), '%.1f s' % middle(form, 'first_token_seconds'), '%.1f s' % middle(form, 'seconds'), '%d of %d' % (sum(x['repeating'] for x in texts(form)), TOPICS)]) for form, name in WRITTEN.items())]
@@ -141,7 +144,7 @@ def measure(r) -> tuple:
     numbers = dict(choosing=PARTS['choosing'], main=PARTS['main'], ours=count(rows(ours)), rival=count(rows(rival)), ours_only=ours_only, rival_only=rival_only, p_places=p, places_diff=100 * (ours_only - rival_only) / PARTS['main'], places_low=100 * low, places_high=100 * high,
                    places_less=100 * (rival_only - ours_only) / PARTS['main'], bm25=count(rows('rag_8_bm25_only')), bm25_first=statistics.mean(x['first_token_seconds'] for x in rows('rag_8_bm25_only')),
                    guess=sum(r.places[i]['answerable_with_a_place_missing'] for i in part['main']), topics=TOPICS, facts=FACTS, facts_ours=facts('kv_64_and_text_8_in_sections'), facts_rival=facts('rag_64_in_sections'), p_sections=p_sections,
-                   facts_ours_once=facts('kv_64_and_text_8'), facts_rival_once=facts('rag_64'), p_once=p_once, tasks=TASKS, code_relaxed=passed('208-draft-4-relaxed', 'passed_plus'), code_strict=passed('208-draft-4', 'passed_plus'), code_server=passed('llama-server', 'passed_plus'),
+                   facts_ours_once=facts('kv_64_and_text_8'), facts_rival_once=facts('rag_64'), p_once=p_once, facts_ours_twice=facts('kv_64_and_text_8_twice'), p_twice=p_twice, loops_once=loops('kv_64_and_text_8'), loops_twice=loops('kv_64_and_text_8_twice') or 'none', tasks=TASKS, code_relaxed=passed('208-draft-4-relaxed', 'passed_plus'), code_strict=passed('208-draft-4', 'passed_plus'), code_server=passed('llama-server', 'passed_plus'),
                    base_relaxed=passed('208-draft-4-relaxed', 'passed_base'), base_strict=passed('208-draft-4', 'passed_base'), base_server=passed('llama-server', 'passed_base'), **chance, **apart,
                    **{key: value for name, form in (('text_alone', 'evidence_text'), ('text_after', 'evidence_text_after_context')) for key, value in ((name, count(rows(form))), (name + '_first', statistics.mean(x['first_token_seconds'] for x in rows(form))))})
     return {'several': several, 'explanations': written, 'code': code}, {name: s % numbers for name, s in SAID.items()}

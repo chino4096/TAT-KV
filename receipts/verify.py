@@ -5,10 +5,10 @@
 
 Every short free answer is scored again from its text. These are stored values, which are checked for completeness and counted, but not
 derived again: teacher-forced results (all_tokens_first), the remarks about the pages and the evidence, the labels in rescoring.json, the
-remark `repeating`, the facts found in the explanations, and the passed tests of the code.
+remark `repeating`, the facts found in the explanations, the key points marked by the judges, and the passed tests of the code.
 
 The speed tests are in speed_test.py, the check of the published build in release.py, the smaller tests in other_tests.py,
-the run on an NVIDIA card in nvidia.py.
+the run on an NVIDIA card in nvidia.py, the message given twice in twice.py, and the questions about a text as a whole in whole_text.py.
 """
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ import nvidia  # noqa: E402
 import other_tests  # noqa: E402
 import release  # noqa: E402
 import speed_test  # noqa: E402
+import twice  # noqa: E402
+import whole_text  # noqa: E402
 from stats import GIB, HERE, OWN_BUILD, TOKEN_BYTES, clock, holm, interval, load, paired_interval, row, share, sign_test, two_sided  # noqa: E402
 
 README = HERE.parent / 'README.md'
@@ -78,6 +80,8 @@ class Records:
         release.check(self)
         other_tests.check(self)
         nvidia.check(self)
+        twice.check(self)
+        whole_text.check(self)
 
     def ids(self, *sets: str) -> list:
         return [i for i, q in self.questions.items() if q['set'] in sets]
@@ -404,8 +408,9 @@ def measure() -> tuple:
     built, published, release_said = release.measure(r)
     decode_chart = {'v01': fast['chart']['v01'], 'plain': built['plain_chart'], 'strict': fast['chart']['strict'], 'default': fast['chart']['default']}
     tables, other_said = other_tests.measure(r)
-    for part, new in zip((tables, other_said), nvidia.measure(r)):
-        part |= new
+    for other in (nvidia, twice, whole_text):
+        for part, new in zip((tables, other_said), other.measure(r)):
+            part |= new
     headline = [
         '- **Decode at 1,048,576 tokens: %.0f tok/s** on texts of up to 300 tokens, counted after the first token, with the defaults of v0.2 and the llama.cpp patch of this repository; %.0f tok/s with the defaults and the unmodified release of llama.cpp, %.0f tok/s with the settings of v0.1. The defaults use *relaxed* drafting, which also keeps some tokens that are not the first choice of the model. With strict drafting (greedy decoding) and the patch it was %.0f tok/s' % (fast['default'], built['plain_chart'][0], fast['first_v01'], fast['strict']),
         '- **Far-context QA at 1,048,576 tokens: %s correct** on short questions with evidence in one place, with the defaults of v0.2: fetched KV plus the text of 8 windows. With the fetched KV alone it was %s, or %s with the two-shot prompt of the pre-registered test. With KV fetch disabled, the two-shot prompt gave %s' % (share(fast['far'], len(ids)), share(fast['far_kv'], len(ids)), share(*far), share(*nothing)),
@@ -413,7 +418,7 @@ def measure() -> tuple:
         '- **Peak VRAM: %.2f GiB** while answering with the defaults of v0.2, %.2f GiB for the prefill and with the settings of v0.1 (process, weights included)' % (fast['vram'], peak(whole)),
         '- **Prefill: 1,048,576 tokens in %s s** (%.0f tok/s), saved as a %.1f GiB session that reopens after a restart' % (
             clock(engine[whole]['read_seconds']).replace(':', ' min '), whole / engine[whole]['read_seconds'], saved[whole]),
-        '- **Plain RAG gives as many correct answers on these questions, without the prefill: %s**, with the text of the 8 best BM25 windows (about %s tokens, median %.1f s until the first token, without the search). On explanations with several facts, plain RAG was better. See [When to use this, and when plain RAG](#when-to-use-this-and-when-plain-rag)' % (
+        '- **Plain RAG gives as many correct answers on these questions, without the prefill: %s**, with the text of the 8 best BM25 windows (about %s tokens, median %.1f s until the first token, without the search). On explanations with several facts and on questions about the text as a whole, plain RAG was better. See [When to use this, and when plain RAG](#when-to-use-this-and-when-plain-rag)' % (
             share(count(rag['rag_8']), len(ids)), format(int(round(sum(x['n_prompt'] for x in rag['rag_8']) / len(ids), -2)), ','), statistics.median(x['prompt_ms'] for x in rag['rag_8']) / 1000),
     ]
     speed = [n / engine[n]['read_seconds'] for n in LENGTHS]
